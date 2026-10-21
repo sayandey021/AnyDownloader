@@ -40,6 +40,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    version='C:/Users/sayan/AppData/Local/Temp/ad0656a4-d118-4953-85eb-55a30b5d7d4b',
+    version='C:/Users/sayan/AppData/Local/Temp/5839aa6f-a231-4da1-9bf1-3657488030fe',
     icon=['../assets/icon.ico'],
 )

@@ -307,12 +307,13 @@ def configure_flet_runtime():
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(aumid)
         except Exception:
             pass
-        try:
-            register_aumid_in_registry(aumid, icon_path)
-            repair_implicit_app_shortcuts(icon_path)
-            ensure_start_menu_shortcut(aumid, icon_path)
-        except Exception:
-            pass
+        if not get_msix_aumid():
+            try:
+                register_aumid_in_registry(aumid, icon_path)
+                repair_implicit_app_shortcuts(icon_path)
+                ensure_start_menu_shortcut(aumid, icon_path)
+            except Exception:
+                pass
 
     if getattr(sys, 'frozen', False):
         # Force Flet to use our patched bundled flet.exe!
@@ -640,7 +641,7 @@ def repair_implicit_app_shortcuts(icon_path):
     except Exception as e:
         print(f"[Taskbar] Implicit shortcuts repair error: {e}")
 
-def set_window_relaunch_properties(hwnd, aumid, relaunch_cmd, display_name="Any Downloader", icon_res=None):
+def set_window_relaunch_properties(hwnd, aumid, relaunch_cmd=None, display_name=None, icon_res=None):
     if sys.platform != "win32":
         return False
     try:
@@ -827,19 +828,26 @@ def apply_native_window_styling(window_title="Any Downloader", icon_path=None, d
 
         # 3. Taskbar Jump List & AppUserModelID properties
         try:
+            is_msix = bool(get_msix_aumid())
             aumid = get_app_user_model_id()
-            register_aumid_in_registry(aumid, icon_path, app_name=window_title)
-            repair_implicit_app_shortcuts(icon_path)
-            ensure_start_menu_shortcut(aumid, icon_path, app_name=window_title)
-            relaunch_cmd = sys.executable if getattr(sys, 'frozen', False) else f'"{sys.executable}" "{os.path.abspath(__file__)}"'
-            formatted_icon = f"{os.path.abspath(icon_path)},0" if icon_path and os.path.exists(icon_path) else None
-            set_window_relaunch_properties(
-                hwnd,
-                aumid=aumid,
-                relaunch_cmd=relaunch_cmd,
-                display_name=window_title,
-                icon_res=formatted_icon
-            )
+            if not is_msix:
+                register_aumid_in_registry(aumid, icon_path, app_name=window_title)
+                repair_implicit_app_shortcuts(icon_path)
+                ensure_start_menu_shortcut(aumid, icon_path, app_name=window_title)
+                relaunch_cmd = sys.executable if getattr(sys, 'frozen', False) else f'"{sys.executable}" "{os.path.abspath(__file__)}"'
+                formatted_icon = f"{os.path.abspath(icon_path)},0" if icon_path and os.path.exists(icon_path) else None
+                set_window_relaunch_properties(
+                    hwnd,
+                    aumid=aumid,
+                    relaunch_cmd=relaunch_cmd,
+                    display_name=window_title,
+                    icon_res=formatted_icon
+                )
+            else:
+                # Packaged MSIX apps: Bind window to package AUMID.
+                # Windows Shell natively resolves the taskbar and jump list icon from package manifest and PRI.
+                # Do NOT set unpackaged relaunch commands/icons, which break shell resolution.
+                set_window_relaunch_properties(hwnd, aumid=aumid)
             # Invalidate shell icon caches so the Taskbar reflects the updated icon immediately
             shell32.SHChangeNotify(0x08000000, 0, None, None)
         except Exception as e:

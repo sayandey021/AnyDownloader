@@ -1,1 +1,1 @@
-flet-desktop-full-1.0.1
+flet-desktop-full-1.0.4

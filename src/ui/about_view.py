@@ -36,7 +36,7 @@ class AboutView(ft.Container):
         )
 
         title = ft.Text("Any Downloader", size=32, weight=ft.FontWeight.BOLD, color=AppTheme.PRIMARY)
-        version = ft.Text("Version 1.9.6", size=16, color=AppTheme.TEXT_SECONDARY)
+        version = ft.Text("Version 1.9.7", size=16, color=AppTheme.TEXT_SECONDARY)
         
         developer = ft.Text("Developed by Sayan Dey", size=18, color=AppTheme.TEXT_PRIMARY)
         
@@ -92,8 +92,11 @@ class AboutView(ft.Container):
 
         def _show_version_history(e):
             changelog_content = ft.Column([
-                ft.Text("v1.9.6 (Current)", weight=ft.FontWeight.BOLD, color=AppTheme.PRIMARY),
-                ft.Text("• Native Windows Title Bar: Restored OS title bar with dynamic Windows 11 DWM color matching (never hides or dims on modal popups).\n• Windows 11 Snap Layouts: Native maximize button hover snapping, Aero snap, and system controls.\n• Instant Tab Switching (< 10ms): Defer offscreen list rendering and isolate container updates to eliminate tab-switch lag.\n• History & Downloads Pagination: Smooth lazy chunking (24–30 items per batch) with 'Load More' controls.\n• In-App Bug Reporting: Direct serverless diagnostic reporting with log submission and screenshot support.\n• Infinite process recursion fix: Added multi-layered recursion guards & process identity checks to flet_launcher.\n• Windows Taskbar Blank Icon Fix: Persistent user icon caching, registry IconResource sync, and implicit shortcut self-healing.\n• Microsoft Store v1.9.6.0 update for seamless launch without extra processes.", color=AppTheme.TEXT_SECONDARY, size=13),
+                ft.Text("v1.9.7 (Current)", weight=ft.FontWeight.BOLD, color=AppTheme.PRIMARY),
+                ft.Text("• Upgraded to Flet 1.0.4 with refreshed Flutter runner engine and full compatibility.\n• MSIX High-DPI Blank Icon Fix: Unified MRT resources.pri index bundling all scale factors (100%–400%) and target sizes.\n• Unplated & Light-Unplated Assets: Added altform-lightunplated variants for crisp taskbar icons across all Windows 11 themes.\n• Packaged AUMID Property Alignment: Streamlined native taskbar integration without conflicting unpackaged relaunch commands.", color=AppTheme.TEXT_SECONDARY, size=13),
+                ft.Divider(color=AppTheme.SURFACE_VARIANT),
+                ft.Text("v1.9.6", weight=ft.FontWeight.BOLD, color=AppTheme.PRIMARY),
+                ft.Text("• Native Windows Title Bar with Windows 11 Snap Layouts & dynamic DWM caption color matching.\n• High-performance UI: Instant tab switching (< 10ms) & lazy chunk pagination for History and Downloads.\n• In-App Diagnostic Bug Reporting with automatic system logs & screenshot capture.\n• Process recursion loop fix with multi-layer guards for flet_launcher.\n• Taskbar icon persistence & implicit shortcut self-healing.", color=AppTheme.TEXT_SECONDARY, size=13),
                 ft.Divider(color=AppTheme.SURFACE_VARIANT),
                 ft.Text("v1.9.4", weight=ft.FontWeight.BOLD, color=AppTheme.PRIMARY),
                 ft.Text("• Fixed backend engine version detection (yt-dlp & spotdl) showing 'Not Installed' in packaged executable on clean PCs.\n• Bundled package dist-info metadata in PyInstaller build scripts.\n• Single-instance enforcement: relaunching from taskbar or shortcut restores & brings existing window to front instead of opening a duplicate.\n• Fixed taskbar right-click menu icon blue border/plate by adding unplated MSIX assets and PRI indexing.\n• Fixed version string formatting in Settings and force-refresh on manual update checks.", color=AppTheme.TEXT_SECONDARY, size=13),

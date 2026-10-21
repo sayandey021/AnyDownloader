@@ -6,7 +6,7 @@ $AppName = "AnyDownloader"
 $DisplayName = "Any Downloader"
 $PublisherName = "CN=37E2AF47-D2FC-489C-BDC1-02C989A7B989"
 $PublisherDisplayName = "SaayanSoft"
-$Version = "1.9.6.0"
+$Version = "1.9.7.0"
 $ExePath = "..\dist\AnyDownloaderApp.exe"
 $MsixDir = "..\MsixTemp"
 $MsixPath = "..\dist\AnyDownloader.msix"
@@ -31,7 +31,7 @@ Write-Host "Generating unplated tile and taskbar assets..."
 python generate_msix_assets.py
 
 # Copy all application tile & unplated icons for AppxManifest and Jump List
-Get-ChildItem -Path "..\assets" -Filter "*.png" | ForEach-Object {
+Get-ChildItem -Path "..\assets" | Where-Object { $_.Extension -match "\.(png|ico)$" } | ForEach-Object {
     Copy-Item $_.FullName -Destination "$MsixDir\assets\"
 }
 
@@ -62,6 +62,11 @@ $Manifest = @"
   <Applications>
     <Application Id="$AppName" Executable="AnyDownloaderApp.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements DisplayName="$DisplayName" Description="A modern video and audio downloader" BackgroundColor="transparent" Square150x150Logo="assets\Square150x150Logo.png" Square44x44Logo="assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="assets\Wide310x150Logo.png">
+          <uap:ShowNameOnTiles>
+            <uap:ShowOn Tile="square150x150Logo" />
+          </uap:ShowNameOnTiles>
+        </uap:DefaultTile>
       </uap:VisualElements>
     </Application>
   </Applications>
@@ -85,6 +90,17 @@ if (-not $MakeAppx -or -not $SignTool) {
 if ($MakePri) {
   Write-Host "Generating resources.pri index with MakePri (unplated taskbar icons)..."
   & $MakePri.FullName createconfig /cf "$MsixDir\priconfig.xml" /dq en-US /pv 10.0.0 /o | Out-Null
+  
+  # Strip <packaging> element so makepri includes ALL scales (100, 125, 150, 200, 400)
+  # directly in resources.pri instead of splitting them into separate resources.scale-*.pri files.
+  # In standalone MSIX packages, split PRI files are ignored, causing taskbar icons to show blank.
+  $PriConf = Get-Content "$MsixDir\priconfig.xml" -Raw
+  $PriConf = $PriConf -replace '<packaging>[\s\S]*?</packaging>', ''
+  Set-Content -Path "$MsixDir\priconfig.xml" -Value $PriConf -Encoding UTF8
+
+  # Clean any stale PRI files before generating the new one
+  Get-ChildItem -Path $MsixDir -Filter "*.pri" | Remove-Item -Force
+
   & $MakePri.FullName new /pr $MsixDir /cf "$MsixDir\priconfig.xml" /of "$MsixDir\resources.pri" /o | Out-Null
   if (Test-Path "$MsixDir\priconfig.xml") { Remove-Item "$MsixDir\priconfig.xml" }
 } else {

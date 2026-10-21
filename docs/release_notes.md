@@ -4,71 +4,36 @@ Welcome to the **Any Downloader** release notes! Below is a comprehensive change
 
 ---
 
-## **v1.9.6 - Process Recursion Loop & Taskbar Blank Icon Fix** *(Current)*
+## **v1.9.7 - Flet 1.0.4 Upgrade & MSIX High-DPI Icon Fix** *(Current)*
+
+### 🚀 Framework & Dependency Upgrades
+- **Upgraded Flet to 1.0.4**:
+  - Upgraded core framework dependencies (`flet>=1.0.4`, `flet-desktop==1.0.4`, `flet-cli==1.0.4`, `flet-platform-assets==1.0.4`).
+  - Re-synced and verified local `.flet_view` client cache and binary patching with the new 1.0.4 Flutter runner engine.
+  - Validated backwards compatibility across all views, controls, asynchronous tasks, and PyInstaller packaging.
 
 ### 🐛 Critical Bug Fixes
-- **Infinite Launcher Process Recursion Loop Hotfix (`flet_launcher.exe` / `flet_bin.exe`)**:
-  - In version 1.9.5.0, our build pipeline experienced an issue where our smart taskbar launcher wrapper (`flet_launcher.exe`) inadvertently overwrote the internal Flutter engine runner (`flet_bin.exe`). Because `flet_launcher.exe` delegates launch arguments to `flet_bin.exe`, having both binaries share the launcher logic without an explicit recursion guard caused each instance to spawn another instance of itself in an infinite loop.
-  - Additionally, because the packaged installer bundles this directory into `%USERPROFILE%\.AnyDownloader\flet_view\`, deleting the folder simply caused the app to unpack the flawed executables again on the next run.
-  - **Resolution & Technical Implementation:**
-    - **1. Multi-Layered Recursion Guards & Process Identity Checks:** Hardened the native C# launcher (`flet_launcher.cs` / `flet.exe`) with four distinct layers of recursion guards to guarantee it can never trigger a self-spawn loop under any circumstance:
-      - *Environment Variable Guard:* Sets `FLET_LAUNCHER_ACTIVE=1` before child execution; any child process inheriting this environment immediately terminates if it attempts to execute launcher logic again.
-      - *Binary Name Check:* If running under the name `flet_bin.exe`, execution halts immediately to prevent running launcher wrapper code as the engine runner.
-      - *Self-Spawn Prevention:* Performs canonical path resolution ensuring the target executable path is never identical to the executing process.
-      - *Binary Identity & Metadata Verification:* Inspects `FileVersionInfo` on target binaries to guarantee `flet.exe` never delegates execution to another instance of `flet_launcher.exe`.
-    - **2. Packaging Pipeline Hardening & Build Gates:** Upgraded build scripts (`scripts/custom_pack.py` and `scripts/patch_flet_exe.py`) with strict binary signature validation:
-      - Added automated binary signature scanners (`_is_flutter_runner` vs. `_is_flet_launcher`) to detect PE headers for `FletLauncher` / `_CorExeMain` signatures vs. genuine Flutter runner bytecode.
-      - Introduced strict build gate assertions in `custom_pack.py` that immediately fail packaging if `flet_bin.exe` is missing or matches launcher signatures, ensuring the Flutter runner (`flet_bin.exe`) and the launcher wrapper (`flet.exe`) cannot be cross-copied or corrupted.
-      - Automated global Flet cache sanitization to guarantee pristine Flutter binaries before build bundling.
-    - **3. Startup Self-Healing & Corrupted Cache Purge:** Integrated self-healing logic into app startup in `main.py` (`configure_flet_runtime`):
-      - Scans and detects corrupted launcher binaries in `%USERPROFILE%\.AnyDownloader\flet_view\` on application startup.
-      - Automatically wipes and purges corrupted launcher copies from `%USERPROFILE%\.AnyDownloader\` before initializing the application, ensuring seamless recovery on upgraded systems.
-      - Strictly routes `FLET_VIEW_PATH` only to genuine Flutter runner binaries.
-- **Windows Taskbar Blank Document Icon Fix (`AppUserModelID` & Icon Persistence)**:
-  - Fixed an issue where the Windows taskbar displayed a generic blank white document icon for running instances even though the window header and thumbnail preview showed the correct icon.
-  - **Root Cause:**
-    - Windows Shell associates taskbar icons via the window's explicit `AppUserModelID` (`SwiftGrab.AnyDownloader.App`). When resolving this ID, Windows checks cached implicit shortcuts in `%APPDATA%\Microsoft\Internet Explorer\Quick Launch\User Pinned\ImplicitAppShortcuts\` and registry keys in `HKCU\Software\Classes\AppUserModelId\`.
-    - In packaged executable builds, `icon_path` resolved into PyInstaller's transient extraction folder (`%TEMP%\_MEIxxxxxx\assets\icon.ico`), causing Windows to cache an implicit taskbar shortcut referencing that temporary folder. Once the process terminated and `_MEIxxxxxx` was cleaned up, the cached shortcut was left with a dead path, causing Windows to fall back to the generic blank paper icon.
-    - Additionally, the registry `IconResource` value pointed to an obsolete path, and `register_aumid_in_registry` did not overwrite `IconResource`.
-  - **Fix 1 (Permanent Icon Persistence):** Added `get_persistent_icon_path()` in `main.py` to copy the application icon to a static user directory (`%USERPROFILE%\.AnyDownloader\app_icon.ico`) that permanently survives PyInstaller session cleanups and directory relocations.
-  - **Fix 2 (Implicit Taskbar Shortcut Repair):** Added `repair_implicit_app_shortcuts()` to automatically inspect `%APPDATA%\Microsoft\Internet Explorer\Quick Launch\User Pinned\ImplicitAppShortcuts\`, repairing stale shortcuts to point to the persistent icon and purging corrupt caches.
-  - **Fix 3 (Registry AUMID IconResource Alignment):** Updated `register_aumid_in_registry()` to explicitly set `IconResource` (`<path>,0`) alongside `IconUri` and `IconPath`, ensuring Windows Explorer retrieves the verified permanent icon.
-  - **Fix 4 (DPI-Aware 64-bit Window Icon Stamping):** Corrected `user32.LoadImageW` ctypes return type to `wintypes.HANDLE` (preventing 64-bit pointer truncation), added dynamic system DPI metric queries (`SM_CXICON`, `SM_CYICON`, `SM_CXSMICON`, `SM_CYSMICON`), and emitted `SHChangeNotify(SHCNE_ASSOCCHANGED)` to prompt Windows Explorer to refresh its icon cache immediately.
+- **MSIX Taskbar and Preview Blank Icon Fix (MakePri Unified Indexing)**:
+  - Fixed an issue where installed MSIX packages displayed a completely invisible or blank icon on the Windows 11 taskbar button and thumbnail preview window header on high-DPI (125%/150%) screens.
+  - Stripped automatic resource package splitting (`<packaging>`) from `priconfig.xml` so `makepri.exe` bundles all DPI scales (`Scale-100`, `Scale-125`, `Scale-150`, `Scale-200`, `Scale-400`), target sizes (16–256), and unplated variants (`_altform-unplated`, `_altform-lightunplated`) into a single unified `resources.pri` file.
+  - Cleaned up obsolete reversed naming formats to avoid duplicate/ambiguous PRI candidate entries.
+  - Packaged MSIX applications now bypass unpackaged relaunch property injections that previously conflicted with Windows Shell's native MSIX asset resolution.
+
+---
+
+## **v1.9.6 - Process Recursion Fix, UI Performance & Bug Reporting**
+
+### 🐛 Critical Bug Fixes
+- **Infinite Launcher Process Recursion Fix (`flet_launcher.exe` / `flet_bin.exe`)**: Added four-layer recursion guards (environment variable flag, process name check, canonical path resolution, and file version inspection) alongside strict build gate validation to prevent the launcher wrapper from recursively spawning itself.
+- **Windows Taskbar Blank Icon Fix**: Copied application icon to a static user directory (`%USERPROFILE%\.AnyDownloader\app_icon.ico`) to survive temporary folder cleanups, synced registry `IconResource`, and repaired cached implicit shortcuts.
 
 ### 🚀 Performance & UI Optimizations
-- **Instant Tab Switching & Lazy List Rendering (< 10ms)**:
-  - Fixed an issue where switching between tabs (Search, History, Downloads, Settings, About) took several seconds when a large number of history or download items were present.
-  - **Root Cause:**
-    - On every tab switch, `refresh_downloads_list()` was being executed unconditionally, sorting and reconstructing every download card widget even when navigating to unrelated tabs.
-    - Full-page reconciliations (`page.update()`) forced Flutter to re-serialize and redraw every control across the entire application window on every click.
-    - Synchronous file existence and file size lookups on disk repeatedly checked deleted or missing download paths on the main thread.
-  - **Resolution:**
-    - **Deferred Downloads List Refresh:** Inactive tab rendering is now deferred using an internal dirty flag (`_downloads_dirty`). Downloads list only renders when actively viewing the Downloads tab.
-    - **Targeted Container Updates:** Replaced full-window `page.update()` in tab navigation with isolated `main_area.update()` and `nav_rail.update()`, dropping tab switch latency to under 10ms.
-    - **History & Downloads Pagination:** Implemented lazy chunking (24 items per batch in History, 30 items per batch in Downloads) with an interactive *"Load More"* button, ensuring large libraries never lag the interface.
-    - **Filesystem Cache:** Cached missing file existence checks (`_filesize_cache`) to completely eliminate redundant synchronous disk I/O.
-
-### 🎨 Window Chrome & Design
-- **Native Windows Title Bar with Dynamic DWM Color & Theme Sync**:
-  - Restored the genuine Windows 10/11 native title bar (`page.window.title_bar_hidden = False`), completely eliminating the issue where in-app title bars would hide, freeze, or get dimmed when popups, modal alerts, or dialogs (e.g. Bug Report, Close App, or Update dialogs) were opened.
-  - **Windows 11 DWM Color Matching:** Integrated Windows DWM attributes (`DWMWA_CAPTION_COLOR = 35` and `DWMWA_TEXT_COLOR = 36`) to match the title bar color directly to the app's Dark Slate (`#0f172a`) and Light (`#f1f5f9`) theme backgrounds in real time.
-  - **Windows 11 Snap Layouts & Native Controls:** Fully restored native Windows 11 Snap Layout grids on maximize button hover, Aero Snap, hardware-accelerated window dragging, and `Alt + Space` system menu.
+- **Instant Tab Switching (< 10ms)**: Deferred inactive list rendering, replaced full-window updates with targeted container updates, and implemented lazy chunk pagination (24 items in History, 30 items in Downloads) with "Load More" controls.
+- **Native Windows Title Bar & Windows 11 Snap**: Restored OS title bar with dynamic Windows 11 DWM color matching (`#0f172a` / `#f1f5f9`), native maximize button hover Snap Layouts, and Aero Snap.
 
 ### ✨ New Features
-- **Updated Version History in About View**:
-  - Refreshed the in-app *Version History* dialog in the About tab with the latest v1.9.6 features, optimizations, and hotfixes.
-
-- **Native In-App Bug Report System (Serverless Webhook / Direct to Developer)**:
-  - Added a streamlined, friction-free bug report system directed to `saayanstudiosoft@gmail.com`.
-  - **Native Modal Dialog:** Clicking *Report a Bug* opens a sleek Fluent UI dialog directly inside Any Downloader without leaving the app or requiring desktop email clients (Outlook, Thunderbird).
-  - **Automated Diagnostics & Logs:** Automatically gathers non-sensitive system info (Windows build, architecture, Python & Flet versions, backend engine versions, FFmpeg status) and the last 50 lines of debug logs (`any_downloader_debug.log` and in-memory ring buffer).
-  - **Transparent Data Inspection:** Includes an expandable preview so users can review the bundled diagnostic data before sending.
-  - **Zero-Cost Serverless Webhook:** Integrates with Google Apps Script (`scripts/google_apps_script.js`), providing a free REST endpoint that forwards reports as formatted HTML emails to Gmail with direct `Reply-To` support.
-  - **Offline & Fallback Safety:** In offline or unconfigured states, provides 1-click fallback buttons to copy the full markdown report to clipboard, open default mail client, or visit GitHub Issues.
-  - **Settings Integration:** Configurable webhook URL in Settings -> Troubleshoot tab.
-
-- **Microsoft Store Update Notice**:
-  - Releasing **v1.9.6.0** directly to the Microsoft Store to address this immediately. Once the update is live in the Store, please update the app and it will launch smoothly without creating extra processes.
+- **In-App Diagnostic Bug Reporting**: Added a native Fluent UI modal dialog to submit diagnostic reports and logs directly to the developer via serverless Google Apps Script webhook, with clipboard and GitHub fallbacks.
+- **Updated Version History in About View**: Refreshed the in-app *Version History* dialog in the About tab.
 
 ---
 
