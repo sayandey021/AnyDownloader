@@ -23,6 +23,7 @@ class SettingsView(ft.Container):
         self.show_back_button = show_back_button
         self.on_theme_changed = on_theme_changed
         self.settings = SettingsManager()
+        self._engine_status_loaded = False
         self.expand = True
         self.bgcolor = ft.Colors.TRANSPARENT
         self.padding = 0
@@ -418,33 +419,70 @@ class SettingsView(ft.Container):
             on_click=lambda e: self._browse_file('cookies_path', self.cookies_path_field),
         )
 
-        login_insta_btn = ft.FilledButton(
-            "Login to Instagram",
-            icon=ft.Icons.CAMERA_ALT_ROUNDED,
-            on_click=lambda e: self._login_browser('https://www.instagram.com/'),
-            bgcolor=AppTheme.SURFACE_VARIANT,
-            color=AppTheme.TEXT_PRIMARY
+        self.browser_login_row = ft.Row(
+            controls=self._build_browser_login_controls(),
+            spacing=10,
+            wrap=True,
         )
-        login_fb_btn = ft.FilledButton(
-            "Login to Facebook",
-            icon=ft.Icons.FACEBOOK_ROUNDED,
-            on_click=lambda e: self._login_browser('https://www.facebook.com/'),
-            bgcolor=AppTheme.SURFACE_VARIANT,
-            color=AppTheme.TEXT_PRIMARY
+
+        # ── Spotify Web API & OAuth PKCE Controls ──
+        from src.backend.spotify_auth import is_spotify_connected, has_spotify_browser_cookies
+        self.spotify_client_id_field = ft.TextField(
+            label="Spotify Client ID (Optional)",
+            value=self.settings.get('spotify_client_id', ''),
+            width=270,
+            border_color=AppTheme.SURFACE_VARIANT,
+            focused_border_color=AppTheme.PRIMARY,
+            color=AppTheme.TEXT_PRIMARY,
+            bgcolor=AppTheme.SURFACE,
+            border_radius=10,
+            hint_text="From developer.spotify.com",
+            tooltip="Optional Spotify App Client ID (add http://127.0.0.1:8888/callback as Redirect URI for OAuth)",
         )
-        login_x_btn = ft.FilledButton(
-            "Login to X (Twitter)",
-            icon=ft.Icons.ALTERNATE_EMAIL_ROUNDED,
-            on_click=lambda e: self._login_browser('https://x.com/'),
-            bgcolor=AppTheme.SURFACE_VARIANT,
-            color=AppTheme.TEXT_PRIMARY
+        self.spotify_client_secret_field = ft.TextField(
+            label="Spotify Client Secret (Optional)",
+            value=self.settings.get('spotify_client_secret', ''),
+            width=270,
+            password=True,
+            can_reveal_password=True,
+            border_color=AppTheme.SURFACE_VARIANT,
+            focused_border_color=AppTheme.PRIMARY,
+            color=AppTheme.TEXT_PRIMARY,
+            bgcolor=AppTheme.SURFACE,
+            border_radius=10,
+            tooltip="Optional Spotify App Client Secret (not needed for OAuth PKCE)",
         )
-        login_yt_btn = ft.FilledButton(
-            "Login to YouTube",
-            icon=ft.Icons.PLAY_CIRCLE_FILL_ROUNDED,
-            on_click=lambda e: self._login_browser('https://www.youtube.com/'),
-            bgcolor=AppTheme.SURFACE_VARIANT,
-            color=AppTheme.TEXT_PRIMARY
+        _sp_oauth = is_spotify_connected()
+        _sp_browser = has_spotify_browser_cookies()
+        self.spotify_browser_btn = ft.FilledButton(
+            "Re-login Spotify (Browser)" if _sp_browser else "Login to Spotify (Browser)",
+            icon=ft.Icons.MUSIC_NOTE_ROUNDED,
+            on_click=lambda e: self._login_browser('https://open.spotify.com/'),
+            bgcolor=AppTheme.SURFACE_VARIANT if _sp_browser else "#1DB954",
+            color=AppTheme.TEXT_PRIMARY if _sp_browser else ft.Colors.WHITE,
+            tooltip="Sign in normally with your Spotify account in the embedded browser (unlocks private & full playlists)",
+        )
+        self.spotify_connect_btn = ft.FilledButton(
+            "Disconnect OAuth" if _sp_oauth else "Connect Spotify (PKCE)",
+            icon=ft.Icons.LINK_OFF_ROUNDED if _sp_oauth else ft.Icons.VPN_KEY_ROUNDED,
+            on_click=self._on_spotify_connect_click,
+            bgcolor=AppTheme.SURFACE_VARIANT if _sp_oauth else "#1DB954",
+            color=AppTheme.TEXT_PRIMARY if _sp_oauth else ft.Colors.WHITE,
+            tooltip="Sign in with Spotify OAuth 2.0 PKCE using your own Spotify Developer Client ID",
+        )
+        if _sp_oauth:
+            _sp_status_label = "Connected via OAuth PKCE ✓"
+            _sp_status_color = AppTheme.SUCCESS
+        elif _sp_browser:
+            _sp_status_label = "Connected via Browser Login ✓"
+            _sp_status_color = AppTheme.SUCCESS
+        else:
+            _sp_status_label = "Not connected (using public fallback)"
+            _sp_status_color = AppTheme.TEXT_SECONDARY
+        self.spotify_status_text = ft.Text(
+            _sp_status_label,
+            size=12,
+            color=_sp_status_color,
         )
 
         def _on_dev_mode_change(e):
@@ -508,6 +546,14 @@ class SettingsView(ft.Container):
             ),
             on_click=self._on_update_engines_click,
             tooltip="Download and install the latest versions of all backend engines"
+        )
+
+        self.auto_update_engines_switch = ft.Switch(
+            label="Auto-Update When Available",
+            value=self.settings.get('auto_update_engines', True),
+            active_color=AppTheme.PRIMARY,
+            label_text_style=ft.TextStyle(color=AppTheme.TEXT_PRIMARY),
+            tooltip="Automatically install backend engine updates when detected (you can still check or update manually anytime)",
         )
 
         # Show a lightweight placeholder immediately — the real engine status
@@ -647,6 +693,12 @@ class SettingsView(ft.Container):
             "General",
             ft.Icons.SETTINGS_ROUNDED,
             [
+                _sub_header("Browser Login"),
+                ft.Text("Login directly via embedded browser:", color=AppTheme.TEXT_SECONDARY, size=13),
+                self.browser_login_row,
+
+                ft.Divider(height=20, color=AppTheme.SURFACE_VARIANT),
+
                 _sub_header("General Behavior"),
                 ft.Row([self.ask_on_close_switch], spacing=20, wrap=True),
                 ft.Row([self.speed_limit_field, self.auto_delete_history_dropdown], spacing=20, wrap=True),
@@ -678,9 +730,27 @@ class SettingsView(ft.Container):
                 _sub_header("Authentication & Bypassing"),
                 ft.Row([self.browser_cookies_dropdown], spacing=10),
                 ft.Row([self.cookies_path_field, cookies_browse_btn], spacing=10),
-                ft.Container(height=4),
-                ft.Text("Or login directly via embedded browser:", color=AppTheme.TEXT_SECONDARY, size=13),
-                ft.Row([login_yt_btn, login_insta_btn, login_fb_btn, login_x_btn], spacing=10, wrap=True),
+                ft.Container(height=6),
+                _sub_header("Spotify Account & API (Optional)"),
+                ft.Text(
+                    "Sign in with your normal Spotify account for private & full playlists, or configure custom API keys.",
+                    size=12,
+                    color=AppTheme.TEXT_SECONDARY,
+                ),
+                ft.Row([self.spotify_browser_btn, self.spotify_status_text], spacing=12, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ft.ExpansionTile(
+                    title=ft.Text("Custom Spotify Developer App / OAuth PKCE (Optional)", size=13, weight=ft.FontWeight.W_500, color=AppTheme.TEXT_PRIMARY),
+                    subtitle=ft.Text("Redirect URI: http://127.0.0.1:8888/callback", size=11, color=AppTheme.TEXT_SECONDARY),
+                    controls=[
+                        ft.Container(
+                            content=ft.Column([
+                                ft.Row([self.spotify_client_id_field, self.spotify_client_secret_field], spacing=10, wrap=True),
+                                ft.Row([self.spotify_connect_btn], spacing=10),
+                            ], spacing=10),
+                            padding=ft.Padding(0, 8, 0, 8),
+                        )
+                    ],
+                ),
                 
                 ft.Divider(height=20, color=AppTheme.SURFACE_VARIANT),
                 
@@ -691,6 +761,7 @@ class SettingsView(ft.Container):
                     self.check_engines_btn,
                     self.update_engines_btn,
                 ], spacing=12, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                self.auto_update_engines_switch,
                 self.engine_status_container,
 
                 ft.Divider(height=20, color=AppTheme.SURFACE_VARIANT),
@@ -1065,7 +1136,8 @@ class SettingsView(ft.Container):
             self.embed_thumbnail_switch, self.embed_metadata_switch,
             self.embed_subs_switch, self.embed_chapters_switch, self.browser_cookies_dropdown,
             self.auto_delete_history_dropdown, self.hw_accel_dropdown,
-            self.sponsorblock_action_dropdown, self.engine_interval_dropdown
+            self.sponsorblock_action_dropdown, self.engine_interval_dropdown,
+            self.auto_update_engines_switch
         ]
         for control in auto_save_controls_change:
             if isinstance(control, ft.Dropdown):
@@ -1090,7 +1162,8 @@ class SettingsView(ft.Container):
 
         auto_save_controls_blur = [
             self.filename_field, self.playlist_filename_field,
-            self.speed_limit_field, self.sub_lang_field
+            self.speed_limit_field, self.sub_lang_field,
+            self.spotify_client_id_field, self.spotify_client_secret_field,
         ]
         for control in auto_save_controls_blur:
             control.on_blur = self._save
@@ -1204,44 +1277,242 @@ class SettingsView(ft.Container):
         if path:
             field.value = path
             self._save(None)
+            if setting_key == 'cookies_path':
+                from src.backend.downloader import DownloaderBackend
+                DownloaderBackend.invalidate_spotify_auth_cache()
+                self._refresh_browser_login_ui()
+                self._refresh_spotify_auth_ui()
             self.update()
             self._page.update()
 
-    def _login_browser(self, url):
-        def run():
-            from src.backend.cookie_manager import CookieManager
-            out_file = CookieManager.open_login_window(url)
-            if out_file and os.path.exists(out_file) and os.path.getsize(out_file) > 0:
-                self.cookies_path_field.value = out_file
-                self.settings.set('cookies_path', out_file)
-                self.settings.save()
-                self.update()
-                
-                # Show confirmation
-                if getattr(self, 'snack_bar', None) in self._page.overlay:
-                    self._page.overlay.remove(self.snack_bar)
-                self.snack_bar = ft.SnackBar(
-                    content=ft.Text("Cookies saved successfully ✓", color=AppTheme.TEXT_PRIMARY),
-                    bgcolor=AppTheme.SUCCESS,
-                    duration=3000
-                )
-                self._page.overlay.append(self.snack_bar)
-                self.snack_bar.open = True
-                self._page.update()
-                
-        if hasattr(self._page, 'run_thread') and self._page.run_thread:
-            self._page.run_thread(run)
-        else:
-            import threading
-            threading.Thread(target=run, daemon=True).start()
+    def _build_browser_login_controls(self):
+        from src.backend.cookie_manager import CookieManager, PLATFORM_LOGIN_CONFIG
 
-    def _load_engine_status_async(self):
+        icons = {
+            'youtube': ft.Icons.PLAY_CIRCLE_FILL_ROUNDED,
+            'instagram': ft.Icons.CAMERA_ALT_ROUNDED,
+            'facebook': ft.Icons.FACEBOOK_ROUNDED,
+            'x': ft.Icons.ALTERNATE_EMAIL_ROUNDED,
+            'spotify': ft.Icons.MUSIC_NOTE_ROUNDED,
+        }
+        status_map = CookieManager.get_logged_in_platforms(self.settings.get('cookies_path'))
+        controls = []
+
+        for key, cfg in PLATFORM_LOGIN_CONFIG.items():
+            label = cfg['label']
+            url = cfg['url']
+            icon = icons.get(key, ft.Icons.LOGIN_ROUNDED)
+            if status_map.get(key):
+                pill = ft.Container(
+                    content=ft.Row([
+                        ft.TextButton(
+                            f"{label} (Logged in)",
+                            icon=ft.Icons.CHECK_CIRCLE_ROUNDED,
+                            icon_color=AppTheme.SUCCESS,
+                            style=ft.ButtonStyle(
+                                color=AppTheme.TEXT_PRIMARY,
+                                padding=ft.Padding(12, 8, 6, 8),
+                            ),
+                            tooltip=f"Logged in to {label}. Click to refresh or switch account.",
+                            on_click=lambda e, u=url: self._login_browser(u),
+                        ),
+                        ft.Container(width=1, height=18, bgcolor=AppTheme.SURFACE_VARIANT),
+                        ft.IconButton(
+                            ft.Icons.LOGOUT_ROUNDED,
+                            icon_color=ft.Colors.RED_400,
+                            icon_size=17,
+                            tooltip=f"Logout from {label}",
+                            style=ft.ButtonStyle(padding=ft.Padding(6, 6, 10, 6)),
+                            on_click=lambda e, k=key: self._logout_browser(k),
+                        ),
+                    ], spacing=0, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                    bgcolor=ft.Colors.with_opacity(0.14, AppTheme.SUCCESS),
+                    border=ft.Border.all(1, AppTheme.SUCCESS),
+                    border_radius=20,
+                )
+                controls.append(pill)
+            else:
+                controls.append(
+                    ft.FilledButton(
+                        f"Login to {label}",
+                        icon=icon,
+                        on_click=lambda e, u=url: self._login_browser(u),
+                        bgcolor=AppTheme.SURFACE_VARIANT,
+                        color=AppTheme.TEXT_PRIMARY,
+                    )
+                )
+        return controls
+
+    def _refresh_browser_login_ui(self):
+        if hasattr(self, 'browser_login_row'):
+            self.browser_login_row.controls = self._build_browser_login_controls()
+            try:
+                self.browser_login_row.update()
+            except Exception:
+                pass
+
+    def _logout_browser(self, platform_key: str):
+        from src.backend.cookie_manager import CookieManager, PLATFORM_LOGIN_CONFIG
+
+        CookieManager.logout_platform(platform_key, self.settings.get('cookies_path'))
+        if platform_key == 'spotify':
+            from src.backend.downloader import DownloaderBackend
+            DownloaderBackend.invalidate_spotify_auth_cache()
+        self._refresh_browser_login_ui()
+        self._refresh_spotify_auth_ui()
+        self.update()
+        label = PLATFORM_LOGIN_CONFIG.get(platform_key, {}).get('label', platform_key.title())
+        self._show_engine_snackbar(
+            f"Logged out from {label}.",
+            AppTheme.SURFACE_VARIANT,
+            duration=3000,
+        )
+
+    def _login_browser(self, url):
+        self._show_engine_snackbar(
+            "Opening login browser... Sign in and close the window when done.",
+            AppTheme.PRIMARY,
+            duration=3500,
+        )
+
+        def run():
+            from src.backend.cookie_manager import CookieManager, PLATFORM_LOGIN_CONFIG
+            out_file, err = CookieManager.open_login_window_with_status(url)
+
+            def update_ui():
+                if out_file and os.path.exists(out_file) and os.path.getsize(out_file) > 0:
+                    self.cookies_path_field.value = out_file
+                    self.settings.set('cookies_path', out_file)
+                    self.settings.save()
+                    platform_key = CookieManager.platform_key_for_url(url)
+                    if platform_key == 'spotify':
+                        from src.backend.downloader import DownloaderBackend
+                        DownloaderBackend.invalidate_spotify_auth_cache()
+                    self._refresh_browser_login_ui()
+                    self._refresh_spotify_auth_ui()
+                    self.update()
+
+                    label = (
+                        PLATFORM_LOGIN_CONFIG.get(platform_key, {}).get('label', platform_key.title())
+                        if platform_key else 'Account'
+                    )
+                    logged_in = (
+                        CookieManager.is_platform_logged_in(platform_key, out_file)
+                        if platform_key else True
+                    )
+                    if logged_in:
+                        self._show_engine_snackbar(
+                            f"Logged in to {label}! Cookies saved ✓",
+                            AppTheme.SUCCESS,
+                            duration=3000,
+                        )
+                    else:
+                        self._show_engine_snackbar(
+                            f"Cookies saved, but no active {label} login was detected. Please finish signing in before closing.",
+                            AppTheme.PRIMARY,
+                            duration=4500,
+                        )
+                elif err:
+                    self._show_engine_snackbar(
+                        f"Browser login failed: {err[:180]}",
+                        AppTheme.ERROR,
+                        duration=5000,
+                    )
+                else:
+                    self._show_engine_snackbar(
+                        "Browser closed without saving any new cookies.",
+                        AppTheme.SURFACE_VARIANT,
+                        duration=3000,
+                    )
+
+            if hasattr(self._page, 'run_thread') and self._page.run_thread:
+                self._page.run_thread(update_ui)
+            else:
+                update_ui()
+
+        import threading
+        threading.Thread(target=run, daemon=True).start()
+
+    def _refresh_spotify_auth_ui(self):
+        from src.backend.spotify_auth import is_spotify_connected, has_spotify_browser_cookies
+        oauth_connected = is_spotify_connected()
+        browser_connected = has_spotify_browser_cookies()
+        self.spotify_browser_btn.text = "Re-login Spotify (Browser)" if browser_connected else "Login to Spotify (Browser)"
+        self.spotify_browser_btn.bgcolor = AppTheme.SURFACE_VARIANT if browser_connected else "#1DB954"
+        self.spotify_browser_btn.color = AppTheme.TEXT_PRIMARY if browser_connected else ft.Colors.WHITE
+
+        self.spotify_connect_btn.text = "Disconnect OAuth" if oauth_connected else "Connect Spotify (PKCE)"
+        self.spotify_connect_btn.icon = ft.Icons.LINK_OFF_ROUNDED if oauth_connected else ft.Icons.VPN_KEY_ROUNDED
+        self.spotify_connect_btn.bgcolor = AppTheme.SURFACE_VARIANT if oauth_connected else "#1DB954"
+        self.spotify_connect_btn.color = AppTheme.TEXT_PRIMARY if oauth_connected else ft.Colors.WHITE
+
+        if oauth_connected:
+            self.spotify_status_text.value = "Connected via OAuth PKCE ✓"
+            self.spotify_status_text.color = AppTheme.SUCCESS
+        elif browser_connected:
+            self.spotify_status_text.value = "Connected via Browser Login ✓"
+            self.spotify_status_text.color = AppTheme.SUCCESS
+        else:
+            self.spotify_status_text.value = "Not connected (using public fallback)"
+            self.spotify_status_text.color = AppTheme.TEXT_SECONDARY
+
+    def _on_spotify_connect_click(self, e):
+        from src.backend.spotify_auth import is_spotify_connected, connect_spotify_pkce, disconnect_spotify
+        from src.backend.downloader import DownloaderBackend
+
+        if is_spotify_connected():
+            disconnect_spotify()
+            DownloaderBackend.invalidate_spotify_auth_cache()
+            self._refresh_spotify_auth_ui()
+            self.update()
+            self._show_engine_snackbar("Disconnected Spotify account.", AppTheme.SURFACE_VARIANT, duration=3000)
+            return
+
+        client_id = (self.spotify_client_id_field.value or "").strip()
+        if not client_id:
+            self._show_engine_snackbar(
+                "Enter your Spotify Client ID first (Redirect URI: http://127.0.0.1:8888/callback).",
+                AppTheme.PRIMARY,
+                duration=4500,
+            )
+            return
+
+        self._save(None)
+        self.spotify_connect_btn.disabled = True
+        self.spotify_connect_btn.text = "Waiting for browser..."
+        self.update()
+
+        def run_pkce():
+            ok, msg = connect_spotify_pkce(client_id)
+            if ok:
+                DownloaderBackend.invalidate_spotify_auth_cache()
+
+            def finish_ui():
+                self.spotify_connect_btn.disabled = False
+                self._refresh_spotify_auth_ui()
+                self.update()
+                self._show_engine_snackbar(
+                    msg,
+                    AppTheme.SUCCESS if ok else AppTheme.ERROR,
+                    duration=4000,
+                )
+
+            if hasattr(self._page, 'run_thread') and self._page.run_thread:
+                self._page.run_thread(finish_ui)
+            else:
+                finish_ui()
+
+        import threading
+        threading.Thread(target=run_pkce, daemon=True).start()
+
+    def _load_engine_status_async(self, force_refresh: bool = False):
         """Load engine version data in a background thread and update the UI when ready."""
         import time
         # Small delay to let the UI frame render before updating the container
         time.sleep(0.05)
         try:
-            content = self._build_engine_status_content()
+            content = self._build_engine_status_content(force_refresh=force_refresh)
+            self._engine_status_loaded = True
             def _update():
                 try:
                     self.engine_status_container.content = content
@@ -1254,6 +1525,11 @@ class SettingsView(ft.Container):
                 _update()
         except Exception:
             pass
+
+    def refresh_engine_status(self):
+        """Refresh the engine status display asynchronously."""
+        import threading
+        threading.Thread(target=self._load_engine_status_async, kwargs={'force_refresh': True}, daemon=True).start()
 
     def _build_engine_status_content(self, check_results=None, force_refresh: bool = False):
         installed = get_installed_engine_versions(force_refresh=force_refresh)
@@ -1338,6 +1614,53 @@ class SettingsView(ft.Container):
             ], spacing=5)
         ], spacing=8)
 
+    def _show_engine_snackbar(self, message: str, bgcolor, duration: int = 3500):
+        if getattr(self, 'snack_bar', None) in self._page.overlay:
+            self._page.overlay.remove(self.snack_bar)
+        self.snack_bar = ft.SnackBar(
+            content=ft.Text(message, color=AppTheme.TEXT_PRIMARY),
+            bgcolor=bgcolor,
+            duration=duration,
+        )
+        self._page.overlay.append(self.snack_bar)
+        self.snack_bar.open = True
+        self._page.update()
+
+    def _run_engine_update(self, packages=None, show_start_snackbar: bool = True):
+        self.update_engines_btn.disabled = True
+        self.update_engines_btn.icon = ft.Icons.HOURGLASS_TOP_ROUNDED
+        self.update_engines_btn.text = "Updating..."
+        self.update()
+
+        if show_start_snackbar:
+            self._show_engine_snackbar(
+                "Updating backend engines in background... Please wait.",
+                AppTheme.PRIMARY,
+                duration=4000,
+            )
+
+        def run_update():
+            success, msg = update_engines(packages=packages)
+            def update_ui():
+                self.update_engines_btn.disabled = False
+                self.update_engines_btn.icon = ft.Icons.UPGRADE_ROUNDED
+                self.update_engines_btn.text = "Update Engines Now"
+                self.engine_status_container.content = self._build_engine_status_content(force_refresh=True)
+                self.update()
+                self._show_engine_snackbar(
+                    msg,
+                    AppTheme.SUCCESS if success else AppTheme.ERROR,
+                    duration=3500,
+                )
+
+            if hasattr(self._page, 'run_thread') and self._page.run_thread:
+                self._page.run_thread(update_ui)
+            else:
+                update_ui()
+
+        import threading
+        threading.Thread(target=run_update, daemon=True).start()
+
     def _on_check_engines_click(self, e):
         self.check_engines_btn.disabled = True
         self.check_engines_btn.icon = ft.Icons.HOURGLASS_TOP_ROUNDED
@@ -1353,24 +1676,27 @@ class SettingsView(ft.Container):
                 self.engine_status_container.content = self._build_engine_status_content(results)
                 self.update()
 
-                if getattr(self, 'snack_bar', None) in self._page.overlay:
-                    self._page.overlay.remove(self.snack_bar)
-
                 if results.get('has_updates'):
-                    self.snack_bar = ft.SnackBar(
-                        content=ft.Text("Engine updates available! Click 'Update Engines Now' to install.", color=AppTheme.TEXT_PRIMARY),
-                        bgcolor=AppTheme.PRIMARY,
-                        duration=3500
-                    )
+                    upgrades = [k for k, v in results['engines'].items() if v.get('update_available')]
+                    if self.settings.get('auto_update_engines', True) and upgrades:
+                        self._show_engine_snackbar(
+                            f"Updates found for {', '.join(upgrades)}. Auto-updating in background...",
+                            AppTheme.PRIMARY,
+                            duration=4000,
+                        )
+                        self._run_engine_update(packages=upgrades, show_start_snackbar=False)
+                    else:
+                        self._show_engine_snackbar(
+                            "Engine updates available! Click 'Update Engines Now' to install.",
+                            AppTheme.PRIMARY,
+                            duration=3500,
+                        )
                 else:
-                    self.snack_bar = ft.SnackBar(
-                        content=ft.Text("All backend engines are up to date!", color=AppTheme.TEXT_PRIMARY),
-                        bgcolor=AppTheme.SUCCESS,
-                        duration=3000
+                    self._show_engine_snackbar(
+                        "All backend engines are up to date!",
+                        AppTheme.SUCCESS,
+                        duration=3000,
                     )
-                self._page.overlay.append(self.snack_bar)
-                self.snack_bar.open = True
-                self._page.update()
 
             if hasattr(self._page, 'run_thread') and self._page.run_thread:
                 self._page.run_thread(update_ui)
@@ -1381,49 +1707,7 @@ class SettingsView(ft.Container):
         threading.Thread(target=run_check, daemon=True).start()
 
     def _on_update_engines_click(self, e):
-        self.update_engines_btn.disabled = True
-        self.update_engines_btn.icon = ft.Icons.HOURGLASS_TOP_ROUNDED
-        self.update_engines_btn.text = "Updating..."
-        self.update()
-
-        if getattr(self, 'snack_bar', None) in self._page.overlay:
-            self._page.overlay.remove(self.snack_bar)
-        self.snack_bar = ft.SnackBar(
-            content=ft.Text("Updating backend engines in background... Please wait.", color=AppTheme.TEXT_PRIMARY),
-            bgcolor=AppTheme.PRIMARY,
-            duration=4000
-        )
-        self._page.overlay.append(self.snack_bar)
-        self.snack_bar.open = True
-        self._page.update()
-
-        def run_update():
-            success, msg = update_engines()
-            def update_ui():
-                self.update_engines_btn.disabled = False
-                self.update_engines_btn.icon = ft.Icons.UPGRADE_ROUNDED
-                self.update_engines_btn.text = "Update Engines Now"
-                self.engine_status_container.content = self._build_engine_status_content(force_refresh=True)
-                self.update()
-
-                if getattr(self, 'snack_bar', None) in self._page.overlay:
-                    self._page.overlay.remove(self.snack_bar)
-                self.snack_bar = ft.SnackBar(
-                    content=ft.Text(msg, color=AppTheme.TEXT_PRIMARY),
-                    bgcolor=AppTheme.SUCCESS if success else AppTheme.ERROR,
-                    duration=3500
-                )
-                self._page.overlay.append(self.snack_bar)
-                self.snack_bar.open = True
-                self._page.update()
-
-            if hasattr(self._page, 'run_thread') and self._page.run_thread:
-                self._page.run_thread(update_ui)
-            else:
-                update_ui()
-
-        import threading
-        threading.Thread(target=run_update, daemon=True).start()
+        self._run_engine_update(packages=None, show_start_snackbar=True)
 
     def _show_templates_info(self, e):
         templates = [
@@ -1727,8 +2011,20 @@ class SettingsView(ft.Container):
         selected_sb_cats = [cid for cid, cb in self.sponsorblock_cat_checkboxes.items() if cb.value]
         self.settings.set('sponsorblock_categories', selected_sb_cats)
         
+        if hasattr(self, 'spotify_client_id_field'):
+            old_id = self.settings.get('spotify_client_id', '')
+            old_sec = self.settings.get('spotify_client_secret', '')
+            new_id = (self.spotify_client_id_field.value or '').strip()
+            new_sec = (self.spotify_client_secret_field.value or '').strip()
+            self.settings.set('spotify_client_id', new_id)
+            self.settings.set('spotify_client_secret', new_sec)
+            if new_id != old_id or new_sec != old_sec:
+                from src.backend.downloader import DownloaderBackend
+                DownloaderBackend.invalidate_spotify_auth_cache()
         if hasattr(self, 'engine_interval_dropdown') and self.engine_interval_dropdown.value:
             self.settings.set('engine_update_interval', self.engine_interval_dropdown.value)
+        if hasattr(self, 'auto_update_engines_switch'):
+            self.settings.set('auto_update_engines', self.auto_update_engines_switch.value)
         
         self.settings.save()
 
@@ -1768,8 +2064,17 @@ class SettingsView(ft.Container):
                 cb.value = (cid in saved_cats)
                 cb.disabled = not is_sb
             self.sponsorblock_options_container.opacity = 1.0 if is_sb else 0.4
+        if hasattr(self, 'spotify_client_id_field'):
+            self.spotify_client_id_field.value = self.settings.get('spotify_client_id', '')
+            self.spotify_client_secret_field.value = self.settings.get('spotify_client_secret', '')
+            self._refresh_browser_login_ui()
+            self._refresh_spotify_auth_ui()
         if hasattr(self, 'engine_interval_dropdown'):
             self.engine_interval_dropdown.value = self.settings.get('engine_update_interval', 'weekly')
+        if hasattr(self, 'auto_update_engines_switch'):
+            self.auto_update_engines_switch.value = self.settings.get('auto_update_engines', True)
+        if self._engine_status_loaded:
+            self.refresh_engine_status()
         try:
             self.update()
         except:

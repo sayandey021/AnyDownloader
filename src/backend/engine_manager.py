@@ -11,6 +11,18 @@ from typing import Dict, Any, Optional, Callable
 from src.backend.settings import SettingsManager
 
 _cached_engine_versions: Optional[Dict[str, str]] = None
+_update_lock = threading.Lock()
+
+_PYPI_PACKAGE_MAP = {
+    'yt-dlp': 'yt-dlp',
+    'spotdl': 'spotdl',
+    'curl_cffi': 'curl-cffi',
+}
+
+
+def is_updating_engines() -> bool:
+    """Return True if an engine update is currently running."""
+    return _update_lock.locked()
 
 
 def get_installed_engine_versions(force_refresh: bool = False) -> Dict[str, str]:
@@ -141,14 +153,8 @@ def check_for_engine_updates(force_refresh: bool = True) -> Dict[str, Any]:
         'error': None
     }
 
-    packages = {
-        'yt-dlp': 'yt-dlp',
-        'spotdl': 'spotdl',
-        'curl_cffi': 'curl-cffi',
-    }
-
     has_updates = False
-    for engine_key, pypi_name in packages.items():
+    for engine_key, pypi_name in _PYPI_PACKAGE_MAP.items():
         curr_v = current_versions.get(engine_key, 'Unknown')
         latest_v = fetch_latest_pypi_version(pypi_name)
         update_avail = False
@@ -205,55 +211,111 @@ def update_engines(
     Run pip upgrade for specified packages in background.
     Returns (success: bool, message: str).
     """
-    if packages is None:
-        packages = ['yt-dlp', 'spotdl', 'curl_cffi']
+    global _cached_engine_versions
 
-    # Locate a valid python/pip runner
-    python_cmd = None
-    if not getattr(sys, 'frozen', False):
-        python_cmd = [sys.executable, "-m", "pip"]
-    else:
-        # If running inside a packaged binary, attempt to find system python/pip
-        sys_py = shutil.which("python") or shutil.which("python3") or shutil.which("py")
-        if sys_py:
-            python_cmd = [sys_py, "-m", "pip"]
-        elif shutil.which("pip"):
-            python_cmd = [shutil.which("pip")]
-
-    if not python_cmd:
-        msg = "Python pip was not found on this system. Please update engines manually using 'pip install -U yt-dlp spotdl'."
+    if not _update_lock.acquire(blocking=False):
+        msg = "An engine update is already in progress."
         if progress_callback:
             progress_callback(msg)
         return False, msg
 
-    cmd = [*python_cmd, "install", "--upgrade", *packages]
-    if progress_callback:
-        progress_callback(f"Running upgrade for {', '.join(packages)}...")
-
     try:
-        creation_flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=180,
-            creationflags=creation_flags
-        )
+        if packages is None:
+            packages = list(_PYPI_PACKAGE_MAP.keys())
 
-        if proc.returncode == 0:
-            msg = f"Successfully updated engines: {', '.join(packages)}"
-            if progress_callback:
-                progress_callback(msg)
-            return True, msg
+        pip_packages = [_PYPI_PACKAGE_MAP.get(p, p) for p in packages]
+
+        # Locate a valid python/pip runner
+        python_cmd = None
+        if not getattr(sys, 'frozen', False):
+            python_cmd = [sys.executable, "-m", "pip"]
         else:
-            err = proc.stderr.strip() or proc.stdout.strip() or "Unknown pip error"
-            msg = f"Update failed: {err[:200]}"
+            # If running inside a packaged binary, attempt to find system python/pip
+            sys_py = shutil.which("python") or shutil.which("python3") or shutil.which("py")
+            if sys_py:
+                python_cmd = [sys_py, "-m", "pip"]
+            elif shutil.which("pip"):
+                python_cmd = [shutil.which("pip")]
+
+        if not python_cmd:
+            msg = "Python pip was not found on this system. Please update engines manually using 'pip install -U yt-dlp spotdl'."
             if progress_callback:
                 progress_callback(msg)
             return False, msg
-    except Exception as e:
-        msg = f"Update error: {e}"
+
+        cmd = [*python_cmd, "install", "--upgrade", *pip_packages]
         if progress_callback:
-            progress_callback(msg)
-        return False, msg
+            progress_callback(f"Running upgrade for {', '.join(packages)}...")
+
+        try:
+            creation_flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=180,
+                creationflags=creation_flags
+            )
+
+            if proc.returncode == 0:
+                _cached_engine_versions = None
+                msg = f"Successfully updated engines: {', '.join(packages)}"
+                if progress_callback:
+                    progress_callback(msg)
+                return True, msg
+            else:
+                err = proc.stderr.strip() or proc.stdout.strip() or "Unknown pip error"
+                msg = f"Update failed: {err[:200]}"
+                if progress_callback:
+                    progress_callback(msg)
+                return False, msg
+        except Exception as e:
+            msg = f"Update error: {e}"
+            if progress_callback:
+                progress_callback(msg)
+            return False, msg
+    finally:
+        _update_lock.release()
+
+
+def check_and_auto_update_engines(
+    progress_callback: Optional[Callable[[str], None]] = None
+) -> Dict[str, Any]:
+    """Check for engine updates and automatically install them if enabled."""
+    results = check_for_engine_updates()
+    results['auto_updated'] = False
+    results['upgraded'] = []
+    results['update_success'] = None
+    results['update_message'] = None
+
+    if not results.get('has_updates'):
+        return results
+
+    upgrades = [k for k, v in results.get('engines', {}).items() if v.get('update_available')]
+    if not upgrades:
+        return results
+
+    settings = SettingsManager()
+    if not settings.get('auto_update_engines', True):
+        return results
+
+    results['auto_updated'] = True
+    success, msg = update_engines(packages=upgrades, progress_callback=progress_callback)
+    results['update_success'] = success
+    results['update_message'] = msg
+
+    if success:
+        results['upgraded'] = upgrades
+        refreshed = get_installed_engine_versions(force_refresh=True)
+        for engine_key in upgrades:
+            if engine_key in results['engines']:
+                new_v = refreshed.get(engine_key)
+                if new_v and new_v not in ('Not Installed', 'Unknown'):
+                    results['engines'][engine_key]['current'] = new_v
+                results['engines'][engine_key]['update_available'] = False
+        results['has_updates'] = any(
+            v.get('update_available') for v in results['engines'].values()
+        )
+
+    return results

@@ -15,10 +15,12 @@ if sys.platform == "win32":
         target = (str(app_name or '') + ' ' + str(cmd_line or '')).lower()
         if 'flet.exe' not in target:
             creationflags |= 0x08000000  # CREATE_NO_WINDOW
-            if startupinfo is None:
-                startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = 0  # SW_HIDE
+            # Do not set SW_HIDE on GUI subprocesses like cookie_browser (would hide their window)
+            if 'cookie_browser' not in target:
+                if startupinfo is None:
+                    startupinfo = subprocess.STARTUPINFO()
+                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                startupinfo.wShowWindow = 0  # SW_HIDE
 
         return _orig_CreateProcess(app_name, cmd_line, proc_attrs, thread_attrs, inherit_handles, creationflags, env, cwd, startupinfo)
 
@@ -32,25 +34,27 @@ if sys.platform == "win32":
         def __init__(self, *args, **kwargs):
             # Do not force CREATE_NO_WINDOW on flet.exe GUI client
             cmd_args = args[0] if args else kwargs.get("args")
-            is_flet = False
-            if cmd_args:
-                first_arg = cmd_args[0] if isinstance(cmd_args, (list, tuple)) else str(cmd_args)
-                if "flet.exe" in str(first_arg).lower():
-                    is_flet = True
+            if isinstance(cmd_args, (list, tuple)):
+                cmd_str = " ".join(str(a) for a in cmd_args).lower()
+            else:
+                cmd_str = str(cmd_args or "").lower()
+            is_flet = "flet.exe" in cmd_str
+            is_cookie_browser = "cookie_browser" in cmd_str
 
             if not is_flet:
                 creationflags = kwargs.get("creationflags", 0)
                 creationflags |= subprocess.CREATE_NO_WINDOW
                 kwargs["creationflags"] = creationflags
 
-                if "startupinfo" in kwargs and kwargs["startupinfo"] is not None:
-                    kwargs["startupinfo"].dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                    kwargs["startupinfo"].wShowWindow = 0
-                elif len(args) <= 12:
-                    si = subprocess.STARTUPINFO()
-                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                    si.wShowWindow = 0
-                    kwargs["startupinfo"] = si
+                if not is_cookie_browser:
+                    if "startupinfo" in kwargs and kwargs["startupinfo"] is not None:
+                        kwargs["startupinfo"].dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                        kwargs["startupinfo"].wShowWindow = 0
+                    elif len(args) <= 12:
+                        si = subprocess.STARTUPINFO()
+                        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                        si.wShowWindow = 0
+                        kwargs["startupinfo"] = si
 
             super().__init__(*args, **kwargs)
 
@@ -981,6 +985,11 @@ async def main(page: ft.Page):
 
     def force_exit_app():
         def _cleanup():
+            try:
+                from src.backend.cookie_manager import CookieManager
+                CookieManager.close_active_login_windows()
+            except Exception:
+                pass
             global tray_icon
             if tray_icon:
                 try:
@@ -1136,21 +1145,43 @@ async def main(page: ft.Page):
         main_view = MainView(page)
         page.add(main_view)
 
-        # Scheduled backend engine update check (daily, weekly, monthly)
+        # Scheduled backend engine update check & auto-update (daily, weekly, monthly)
         def _check_engine_updates_startup():
             try:
                 import time
-                from src.backend.engine_manager import should_check_for_updates, check_for_engine_updates
+                from src.backend.engine_manager import should_check_for_updates, check_and_auto_update_engines
                 if should_check_for_updates():
-                    results = check_for_engine_updates()
-                    if results.get('has_updates'):
-                        time.sleep(2.5)  # Wait for UI to fully mount
+                    started_at = time.time()
+                    results = check_and_auto_update_engines()
+                    auto_updated = results.get('auto_updated', False)
+                    has_updates = results.get('has_updates', False)
+
+                    if auto_updated or has_updates:
+                        remaining = 2.5 - (time.time() - started_at)
+                        if remaining > 0:
+                            time.sleep(remaining)  # Wait for UI to fully mount
+
                         def show_banner():
-                            upgrades = [k for k, v in results['engines'].items() if v.get('update_available')]
+                            if hasattr(main_view, 'settings_view'):
+                                main_view.settings_view.refresh_engine_status()
+
+                            if auto_updated and results.get('update_success'):
+                                upgraded = results.get('upgraded') or []
+                                icon = ft.Icon(ft.Icons.CHECK_CIRCLE_ROUNDED, color=AppTheme.SUCCESS)
+                                msg_text = f"Auto-updated backend engines: {', '.join(upgraded)}."
+                            elif auto_updated:
+                                upgrades = [k for k, v in results['engines'].items() if v.get('update_available')]
+                                icon = ft.Icon(ft.Icons.UPGRADE_ROUNDED, color=AppTheme.PRIMARY)
+                                msg_text = f"Engine update available for {', '.join(upgrades)}, but auto-update failed. Check Settings > Advanced."
+                            else:
+                                upgrades = [k for k, v in results['engines'].items() if v.get('update_available')]
+                                icon = ft.Icon(ft.Icons.UPGRADE_ROUNDED, color=AppTheme.PRIMARY)
+                                msg_text = f"Engine update available for {', '.join(upgrades)}! Check Settings > Advanced."
+
                             sb = ft.SnackBar(
                                 content=ft.Row([
-                                    ft.Icon(ft.Icons.UPGRADE_ROUNDED, color=AppTheme.PRIMARY),
-                                    ft.Text(f"Engine update available for {', '.join(upgrades)}! Check Settings > Advanced.", color=AppTheme.TEXT_PRIMARY),
+                                    icon,
+                                    ft.Text(msg_text, color=AppTheme.TEXT_PRIMARY),
                                 ], spacing=10),
                                 bgcolor=AppTheme.SURFACE_VARIANT,
                                 duration=6000,
@@ -1158,6 +1189,7 @@ async def main(page: ft.Page):
                             page.overlay.append(sb)
                             sb.open = True
                             page.update()
+
                         if hasattr(page, 'run_thread') and page.run_thread:
                             page.run_thread(show_banner)
                         else:
@@ -1244,6 +1276,11 @@ async def main(page: ft.Page):
     page.update()
     apply_native_window_styling("Any Downloader", icon_ico_path, dark=(AppTheme.MODE == 'dark'))
 if __name__ == "__main__":
+    if len(sys.argv) >= 4 and sys.argv[1] == "--cookie-browser":
+        from src.backend.cookie_browser import run_browser
+        run_browser(sys.argv[2], sys.argv[3])
+        sys.exit(0)
+
     if not init_single_instance():
         sys.exit(0)
 

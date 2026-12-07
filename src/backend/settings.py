@@ -39,7 +39,13 @@ DEFAULTS = {
     'sponsorblock_categories': ['sponsor', 'selfpromo', 'interaction', 'intro', 'outro'],
     'engine_update_interval': 'weekly',  # 'never', 'daily', 'weekly', 'monthly'
     'engine_last_check_time': 0,  # Epoch timestamp
+    'auto_update_engines': True,  # Automatically install available engine updates
     'bug_report_webhook_url': '',  # Google Apps Script Webhook URL
+    'spotify_client_id': '',
+    'spotify_client_secret': '',
+    'spotify_access_token': '',
+    'spotify_refresh_token': '',
+    'spotify_token_expires': 0,
 }
 
 

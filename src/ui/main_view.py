@@ -755,38 +755,16 @@ class MainView(ft.Container):
             time.sleep(0.1) # Allow the fetching dialog to close properly
             
             if info:
-                info['original_url'] = url
-                title = info.get('title') or info.get('fulltitle') or 'Unknown Title'
-                thumb_url = info.get('thumbnail')
-                if not thumb_url and info.get('thumbnails'):
-                    thumb_url = info['thumbnails'][0]['url']
-                
-                # Fallback for playlists without a top-level thumbnail
-                if not thumb_url and info.get('entries'):
-                    entries = info.get('entries', [])
-                    if entries:
-                        first = entries[0]
-                        thumb_url = first.get('thumbnail') or (first.get('thumbnails', [{}])[0].get('url', '') if first.get('thumbnails') else '')
-
-                # Fallback for archive.org cover photos
-                if not thumb_url and 'archive.org/details/' in url:
-                    import re
-                    m = re.search(r'archive\.org/details/([^/?#&]+)', url)
-                    if m:
-                        thumb_url = f"https://archive.org/services/img/{m.group(1)}"
-                        
-                if thumb_url:
-                    if thumb_url.startswith('//'):
-                        thumb_url = 'https:' + thumb_url
-                    elif thumb_url.startswith('/'):
-                        domain = info.get('webpage_url', 'https://archive.org').split('/')[2]
-                        thumb_url = f"https://{domain}{thumb_url}"
-
-                self.search_history_manager.add_search(url, title, thumb_url)
-                self._history_dirty = True
-
-                self.show_snack("Video info fetched!", AppTheme.SUCCESS)
-                self.open_fetch_dialog(info)
+                if info.get('_spotify_needs_login'):
+                    self.show_login_prompt_dialog(
+                        url=url,
+                        platform='spotify',
+                        message=info.get('_spotify_login_reason') or "Log into Spotify to load all tracks from this playlist.",
+                        scenario='spotify_playlist',
+                        partial_info=info,
+                    )
+                else:
+                    self._open_fetched_info(url, info)
             else:
                 self.show_error_panel("Unable to process this link. It may be invalid, private, or currently unsupported.")
                 
@@ -798,8 +776,218 @@ class MainView(ft.Container):
             print(f"[ERROR] Fetching video info failed: {url}")
             traceback.print_exc()
             self.set_loading(False)
-            self.show_error_panel("Unable to process this link. It may be invalid, private, or currently unsupported.")
+            import time
+            time.sleep(0.1)
+            from src.backend.cookie_manager import LoginRequiredError
+            if isinstance(e, LoginRequiredError):
+                self.show_login_prompt_dialog(
+                    url=url,
+                    platform=e.platform,
+                    message=e.message,
+                    scenario=e.scenario,
+                    login_url=e.login_url,
+                    platform_label=e.platform_label,
+                    is_already_logged_in=e.is_already_logged_in,
+                )
+            else:
+                err_msg = str(e)
+                if (
+                    "Stories require" in err_msg
+                    or "Instagram blocks" in err_msg
+                    or "Browser cookie extraction" in err_msg
+                    or "Browser Login" in err_msg
+                ):
+                    self.show_error_panel(err_msg)
+                else:
+                    self.show_error_panel("Unable to process this link. It may be invalid, private, or currently unsupported.")
             self.safe_update()
+
+    def _open_fetched_info(self, url, info):
+        info['original_url'] = url
+        title = info.get('title') or info.get('fulltitle') or 'Unknown Title'
+        thumb_url = info.get('thumbnail')
+        if not thumb_url and info.get('thumbnails'):
+            thumb_url = info['thumbnails'][0]['url']
+
+        # Fallback for playlists without a top-level thumbnail
+        if not thumb_url and info.get('entries'):
+            entries = info.get('entries', [])
+            if entries:
+                first = entries[0]
+                thumb_url = first.get('thumbnail') or (first.get('thumbnails', [{}])[0].get('url', '') if first.get('thumbnails') else '')
+
+        # Fallback for archive.org cover photos
+        if not thumb_url and 'archive.org/details/' in url:
+            import re
+            m = re.search(r'archive\.org/details/([^/?#&]+)', url)
+            if m:
+                thumb_url = f"https://archive.org/services/img/{m.group(1)}"
+
+        if thumb_url:
+            if thumb_url.startswith('//'):
+                thumb_url = 'https:' + thumb_url
+            elif thumb_url.startswith('/'):
+                domain = info.get('webpage_url', 'https://archive.org').split('/')[2]
+                thumb_url = f"https://{domain}{thumb_url}"
+
+        self.search_history_manager.add_search(url, title, thumb_url)
+        self._history_dirty = True
+
+        self.show_snack("Video info fetched!", AppTheme.SUCCESS)
+        self.open_fetch_dialog(info)
+
+    def show_login_prompt_dialog(
+        self,
+        url,
+        platform,
+        message,
+        scenario="content",
+        login_url=None,
+        platform_label=None,
+        is_already_logged_in=False,
+        partial_info=None,
+    ):
+        from src.backend.cookie_manager import CookieManager, PLATFORM_LOGIN_CONFIG
+
+        resolved_key, resolved_label, resolved_url = CookieManager.get_login_target_for_url(url)
+        plat_key = platform or resolved_key
+        plat_label = platform_label or resolved_label or "Account"
+        target_login_url = login_url or resolved_url
+
+        status_text = ft.Text("", size=12, color=AppTheme.PRIMARY, visible=False)
+        body_controls = [
+            ft.Text(message, color=AppTheme.TEXT_SECONDARY, selectable=True),
+        ]
+        if scenario in ("story", "post", "profile_pic") and plat_key in ("instagram", "facebook", "x"):
+            body_controls.append(
+                ft.Text(
+                    "Note: For private accounts, make sure you sign in with an account that follows or has access to that profile.",
+                    size=12,
+                    color=AppTheme.TEXT_SECONDARY,
+                )
+            )
+        body_controls.append(status_text)
+
+        def close_dlg(e=None):
+            dlg.open = False
+            self._page.update()
+
+        def on_continue_partial(e):
+            dlg.open = False
+            self._page.update()
+            self._open_fetched_info(url, partial_info)
+
+        cancel_btn = ft.TextButton("Cancel", on_click=close_dlg)
+        actions = [cancel_btn]
+
+        if partial_info is not None:
+            partial_count = len(partial_info.get("entries") or [])
+            continue_btn = ft.TextButton(
+                f"Continue ({partial_count} tracks)",
+                on_click=on_continue_partial,
+            )
+            actions.append(continue_btn)
+        else:
+            continue_btn = None
+
+        login_btn = None
+        if target_login_url:
+            btn_text = f"Re-login to {plat_label}" if is_already_logged_in else f"Login to {plat_label}"
+
+            def on_login_click(e):
+                import os
+                import threading
+
+                login_btn.disabled = True
+                if continue_btn:
+                    continue_btn.disabled = True
+                status_text.value = f"Opening {plat_label} login browser... Sign in and click Done & Save."
+                status_text.color = AppTheme.PRIMARY
+                status_text.visible = True
+                self._page.update()
+
+                def _run_login():
+                    out_file, err = CookieManager.open_login_window_with_status(target_login_url)
+
+                    def _after_login():
+                        has_file = bool(out_file and os.path.exists(out_file) and os.path.getsize(out_file) > 0)
+                        if has_file and getattr(self, "settings", None) is not None:
+                            self.settings.set("cookies_path", out_file)
+                            self.settings.save()
+                        if plat_key == "spotify":
+                            self.backend.invalidate_spotify_auth_cache()
+                        if hasattr(self, "settings_view"):
+                            try:
+                                self.settings_view.sync_from_settings()
+                            except Exception:
+                                pass
+
+                        logged_in_ok = (
+                            CookieManager.is_platform_logged_in(plat_key, out_file)
+                            if (plat_key and plat_key in PLATFORM_LOGIN_CONFIG)
+                            else has_file
+                        )
+
+                        if logged_in_ok:
+                            dlg.open = False
+                            self._page.update()
+                            self.url_input.value = url
+                            self.show_snack(f"Logged in to {plat_label}! Retrying fetch...", AppTheme.SUCCESS)
+                            self.fetch_info(None)
+                        else:
+                            login_btn.disabled = False
+                            if continue_btn:
+                                continue_btn.disabled = False
+                            status_text.value = (
+                                f"Browser login error: {err[:160]}"
+                                if err
+                                else f"No active {plat_label} login detected. Please finish signing in and click Done & Save."
+                            )
+                            status_text.color = AppTheme.ERROR
+                            status_text.visible = True
+                            self._page.update()
+
+                    if hasattr(self._page, "run_thread") and self._page.run_thread:
+                        self._page.run_thread(_after_login)
+                    else:
+                        _after_login()
+
+                threading.Thread(target=_run_login, daemon=True).start()
+
+            login_btn = ft.FilledButton(
+                btn_text,
+                icon=ft.Icons.LOGIN_ROUNDED,
+                on_click=on_login_click,
+                style=ft.ButtonStyle(
+                    color=ft.Colors.WHITE,
+                    bgcolor=AppTheme.PRIMARY,
+                    shape=ft.RoundedRectangleBorder(radius=8),
+                ),
+            )
+            actions.append(login_btn)
+
+        dlg = ft.AlertDialog(
+            title=ft.Row([
+                ft.Icon(ft.Icons.LOCK_OUTLINE_ROUNDED, color=AppTheme.PRIMARY),
+                ft.Text(
+                    f"{plat_label} Login Recommended" if partial_info is not None else "Login Required",
+                    weight=ft.FontWeight.BOLD,
+                    color=AppTheme.TEXT_PRIMARY,
+                ),
+            ]),
+            content=ft.Container(
+                content=ft.Column(body_controls, tight=True, spacing=10),
+                width=430,
+                padding=10,
+            ),
+            bgcolor=AppTheme.SURFACE,
+            shape=ft.RoundedRectangleBorder(radius=10),
+            actions=actions,
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        self._page.overlay.append(dlg)
+        dlg.open = True
+        self._page.update()
 
     def show_error_panel(self, message):
         def close_dlg(e):

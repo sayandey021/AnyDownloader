@@ -1,12 +1,20 @@
 # build_msix.ps1
 # This script packages the Flet executable into an MSIX file and signs it with a self-signed certificate.
 
+param(
+  [string]$Version = ""
+)
+
 $IdentityName = "Saayan.AnyDownloader"
 $AppName = "AnyDownloader"
 $DisplayName = "Any Downloader"
 $PublisherName = "CN=37E2AF47-D2FC-489C-BDC1-02C989A7B989"
 $PublisherDisplayName = "SaayanSoft"
-$Version = "1.9.7.0"
+$DefaultVersion = "2.0.0.0"
+if ([string]::IsNullOrWhiteSpace($Version)) {
+  $Version = $DefaultVersion
+}
+Write-Host "MSIX Package Version: $Version" -ForegroundColor Cyan
 $ExePath = "..\dist\AnyDownloaderApp.exe"
 $MsixDir = "..\MsixTemp"
 $MsixPath = "..\dist\AnyDownloader.msix"
@@ -72,7 +80,8 @@ $Manifest = @"
   </Applications>
 </Package>
 "@
-Set-Content -Path "$MsixDir\AppxManifest.xml" -Value $Manifest
+$Utf8NoBom = New-Object System.Text.UTF8Encoding $false
+[System.IO.File]::WriteAllText((Join-Path (Resolve-Path $MsixDir) "AppxManifest.xml"), $Manifest, $Utf8NoBom)
 
 # 3. Locate Windows SDK Tools
 Write-Host "Locating Windows SDK Tools..."
@@ -109,8 +118,14 @@ if ($MakePri) {
 
 # 4. Create MSIX
 Write-Host "Packaging MSIX..."
-if (Test-Path $MsixPath) { Remove-Item -Force $MsixPath }
+if (Test-Path $MsixPath) {
+  Remove-Item -Force $MsixPath -ErrorAction Stop
+}
 & $MakeAppx.FullName pack /d $MsixDir /p $MsixPath
+if ($LASTEXITCODE -ne 0) {
+  Write-Host "Error: MakeAppx.exe failed with exit code $LASTEXITCODE" -ForegroundColor Red
+  exit $LASTEXITCODE
+}
 
 # 5. Generate Certificate if not exists
 if (-not (Test-Path $CertPath)) {
@@ -126,6 +141,10 @@ if (-not (Test-Path $CertPath)) {
 # 6. Sign MSIX
 Write-Host "Signing MSIX..."
 & $SignTool.FullName sign /fd SHA256 /a /f $CertPath /p $CertPassword $MsixPath
+if ($LASTEXITCODE -ne 0) {
+  Write-Host "Error: SignTool.exe failed with exit code $LASTEXITCODE" -ForegroundColor Red
+  exit $LASTEXITCODE
+}
 
-Write-Host "Done! Your MSIX package is ready at: $MsixPath" -ForegroundColor Green
+Write-Host "Done! Your MSIX package (v$Version) is ready at: $MsixPath" -ForegroundColor Green
 Write-Host "Note: You must install the $CertPath certificate to your 'Trusted Root Certification Authorities' before Windows will let you install the MSIX." -ForegroundColor Yellow

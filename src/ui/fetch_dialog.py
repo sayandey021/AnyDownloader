@@ -274,19 +274,51 @@ class FetchDialog(ft.AlertDialog):
             padding=0,
         )
 
-        self.actions = [
+        url_str = self.info.get('original_url', '') or self.info.get('webpage_url', '') or self.info.get('url', '') or ''
+        from src.backend.profile_pic import detect_social_profile_url
+        self._profile_pic_target_url = None
+        if detect_social_profile_url(url_str):
+            self._profile_pic_target_url = url_str
+        else:
+            for cand in (self.info.get('channel_url'), self.info.get('uploader_url')):
+                if cand and detect_social_profile_url(cand):
+                    self._profile_pic_target_url = cand
+                    break
+        is_pfp_card = bool(self.info.get('_is_profile_picture'))
+        has_channel_pfp_btn = bool(not is_pfp_card and self._profile_pic_target_url)
+
+        actions = [
             ft.TextButton("Cancel", on_click=self._cancel,
                           style=ft.ButtonStyle(color=AppTheme.TEXT_SECONDARY)),
-            ft.OutlinedButton(
-                "Thumbnail",
-                icon=ft.Icons.IMAGE_ROUNDED,
-                on_click=self._download_thumbnail,
-                style=ft.ButtonStyle(
-                    color=AppTheme.TEXT_PRIMARY,
-                    shape=ft.RoundedRectangleBorder(radius=8),
-                    padding=ft.Padding(left=16, right=16, top=12, bottom=12),
-                ),
-            ),
+        ]
+        if has_channel_pfp_btn:
+            actions.append(
+                ft.OutlinedButton(
+                    "Profile Pic",
+                    icon=ft.Icons.ACCOUNT_CIRCLE_ROUNDED,
+                    on_click=self._download_profile_picture,
+                    tooltip="Download HD Profile Picture",
+                    style=ft.ButtonStyle(
+                        color=AppTheme.TEXT_PRIMARY,
+                        shape=ft.RoundedRectangleBorder(radius=8),
+                        padding=ft.Padding(left=16, right=16, top=12, bottom=12),
+                    ),
+                )
+            )
+        if not is_pfp_card:
+            actions.append(
+                ft.OutlinedButton(
+                    "Thumbnail",
+                    icon=ft.Icons.IMAGE_ROUNDED,
+                    on_click=self._download_thumbnail,
+                    style=ft.ButtonStyle(
+                        color=AppTheme.TEXT_PRIMARY,
+                        shape=ft.RoundedRectangleBorder(radius=8),
+                        padding=ft.Padding(left=16, right=16, top=12, bottom=12),
+                    ),
+                )
+            )
+        actions.append(
             ft.FilledButton(
                 "Record Stream" if self.is_live else "Download",
                 icon=ft.Icons.FIBER_MANUAL_RECORD if self.is_live else ft.Icons.DOWNLOAD_ROUNDED,
@@ -298,7 +330,8 @@ class FetchDialog(ft.AlertDialog):
                     padding=ft.Padding(left=24, right=24, top=12, bottom=12),
                 ),
             )
-        ]
+        )
+        self.actions = actions
         self.actions_alignment = ft.MainAxisAlignment.END
 
     # ──────────────────────────────────────────────────────────────
@@ -347,7 +380,7 @@ class FetchDialog(ft.AlertDialog):
             thumb_display_h = int(thumb_display_w / aspect)
             # Clamp height to avoid overly tall thumbnails in the panel
             thumb_display_h = min(thumb_display_h, 300)
-        elif is_audio_platform:
+        elif is_audio_platform or self.info.get('_is_profile_picture'):
             thumb_display_h = thumb_display_w  # 1:1 ratio
         else:
             thumb_display_h = 158  # 16:9 default
@@ -1451,6 +1484,104 @@ class FetchDialog(ft.AlertDialog):
 
     def _download_thumbnail(self, e):
         self._start_download(e, is_thumbnail=True)
+
+    def _download_profile_picture(self, e):
+        import threading
+        url_str = self.info.get('original_url', '') or self.info.get('webpage_url', '') or self.info.get('url', '') or ''
+        btn = e.control if e else None
+        if btn:
+            btn.disabled = True
+            btn.text = "Fetching..."
+            self._page.update()
+
+        default_path = self.settings.get('default_download_path')
+        if default_path and os.path.isdir(default_path):
+            output_path = default_path
+        else:
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes('-topmost', True)
+            output_path = filedialog.askdirectory(title="Select Download Folder")
+            root.destroy()
+            if not output_path:
+                if btn:
+                    btn.disabled = False
+                    btn.text = "Profile Pic"
+                    self._page.update()
+                return
+
+        def _worker():
+            from src.backend.profile_pic import (
+                _infer_image_ext,
+                _upgrade_youtube_avatar_url,
+                fetch_profile_picture_info,
+            )
+            target_url = self._profile_pic_target_url or url_str
+            pfp_info = None
+
+            # Fast path: yt-dlp channel playlists often already carry 'avatar_uncropped' in thumbnails
+            if self.is_playlist and self.info.get('thumbnails'):
+                for th in reversed(self.info.get('thumbnails') or []):
+                    th_url = th.get('url') or ''
+                    if th.get('id') == 'avatar_uncropped' and th_url:
+                        up_url = _upgrade_youtube_avatar_url(th_url)
+                        ch_name = (self.info.get('channel') or self.info.get('uploader') or self.info.get('title') or 'Channel').strip()
+                        title = f"{ch_name} - Profile Picture"
+                        ext = _infer_image_ext(up_url)
+                        pfp_info = {
+                            '_type': 'video',
+                            '_is_profile_picture': True,
+                            'id': f"yt_{self.info.get('id', 'channel')}_avatar",
+                            'title': title,
+                            'fulltitle': title,
+                            'uploader': ch_name,
+                            'artist': ch_name,
+                            'original_url': target_url,
+                            'webpage_url': target_url,
+                            'url': up_url,
+                            'thumbnail': up_url,
+                            'duration': 0,
+                            'ext': ext,
+                            'vcodec': 'image',
+                            'acodec': 'none',
+                            'formats': [{'format_id': 'best', 'url': up_url, 'ext': ext, 'vcodec': 'image', 'acodec': 'none'}],
+                        }
+                        break
+
+            if not pfp_info:
+                pfp_info = fetch_profile_picture_info(target_url, self.settings)
+
+            def _finish_ui():
+                if not pfp_info:
+                    if btn:
+                        btn.disabled = False
+                        btn.text = "Profile Pic"
+                    sb = ft.SnackBar(
+                        content=ft.Text("Could not extract HD profile picture for this URL.", color=AppTheme.TEXT_PRIMARY),
+                        bgcolor=AppTheme.ERROR,
+                        duration=3500,
+                    )
+                    self._page.overlay.append(sb)
+                    sb.open = True
+                    self._page.update()
+                    return
+
+                self.open = False
+                self._page.update()
+                if self.on_download_callback:
+                    self.on_download_callback(
+                        pfp_info, "best", False, output_path,
+                        is_image=True, image_ext=pfp_info.get('ext', 'jpg'),
+                    )
+
+            if hasattr(self._page, 'run_thread') and self._page.run_thread:
+                self._page.run_thread(_finish_ui)
+            else:
+                _finish_ui()
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _start_download(self, e, is_thumbnail=False):
         if e and e.control:

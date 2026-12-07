@@ -1,10 +1,46 @@
-# Any Downloader - Release Notes
+# Any Downloader - Changelog
 
-Welcome to the **Any Downloader** release notes! Below is a comprehensive changelog of all major updates, new features, and bug fixes added to the application over time.
+Welcome to the **Any Downloader** changelog! Below is a comprehensive history of all major updates, new features, and bug fixes added to the application over time.
 
 ---
 
-## **v1.9.7 - Flet 1.0.4 Upgrade & MSIX High-DPI Icon Fix** *(Current)*
+## **v2.0.0 - Auto-Updating Engines, Full Spotify Playlists & Branded Browser Login** *(Current)*
+
+### ✨ New Features
+- **Automatic Backend Engine Updates**:
+  - Added automatic background updates (`auto_update_engines` enabled by default) for core engines (`yt-dlp`, `spotdl`, `curl_cffi`) on scheduled startup checks and manual **Check for Updates** scans whenever newer versions are available.
+  - Added an **Auto-Update When Available** toggle in **Settings > Advanced** alongside **Check for Updates** and **Update Engines Now** so users retain full manual control.
+  - Added update concurrency locking, `curl_cffi` -> `curl-cffi` PyPI package mapping, and automatic installed-version cache invalidation after upgrades.
+- **Multi-Tier Spotify Playlist & Metadata Pipeline (Fixes 30-Song Limit)**:
+  - **Tier 1 — Official Spotify Web API**: Added user **OAuth 2.0 PKCE** authentication (with automatic token refresh) and optional custom Spotify `Client ID` / `Client Secret` support, alongside offset-ordered concurrent pagination and `track`/`item` payload support.
+  - **Tier 2 — Browser-Authenticated & Paginated Fallback**: Added `sp_dc`/`sp_key` browser session cookie support via `spotapi` (`PublicPlaylist` / `PublicAlbum` / `Song`) to fetch private, editorial, and 100+ track playlists without Developer API keys.
+  - **Tier 3 — Spotify Embed JSON**: Added single-request `__NEXT_DATA__` embed extraction (`open.spotify.com/embed/...`) for up to 100 tracks before falling back to static HTML.
+- **Quick Browser Login & Per-Platform Session Controls (Settings > General)**:
+  - Moved **Browser Login** (`YouTube`, `Instagram`, `Facebook`, `X (Twitter)`, and `Spotify`) to the top of the **General** settings tab.
+  - Added live logged-in status pills (`<Platform> (Logged in)`) and per-platform **Logout** buttons across all 5 platforms, clearing cookies from both Netscape cookie files and the persistent browser profile database.
+  - Added **Spotify Account & API (Optional)** controls in **Settings > Advanced**, including a collapsible **Custom Spotify Developer App / OAuth PKCE** section (`http://127.0.0.1:8888/callback`).
+- **Branded Embedded Login Browser (`PySide6 QtWebEngine` + `pywebview`)**:
+  - Added a `PySide6.QtWebEngineWidgets` fallback with a persistent profile (`browser_profile`) and `QWebEngineCookieStore` (`HttpOnly` cookie capture) when `pywebview` is unavailable.
+  - Styled the login window to match Any Downloader's active theme and accent color with DWM titlebar coloring, Any Downloader taskbar and titlebar icons (`AppUserModelID`, `IPropertyStore`, `WM_SETICON`), platform-specific titles, crisp high-DPI vector **Back** (history-aware) and **Reload / Retry** buttons, and a **Done & Save** button.
+- **Social Media HD Profile Picture Downloading**:
+  - Added `src/backend/profile_pic.py` to detect and extract full-resolution profile avatars across **Instagram**, **X (Twitter)**, **Facebook**, **TikTok**, **YouTube**, and **Threads** using saved Browser Login cookies when required.
+  - Added full **YouTube Profile Picture** support: parses modern `pageHeaderRenderer`, `c4TabbedHeaderRenderer`, `channelMetadataRenderer`, and `yt3` CDN URLs (upgraded to `=s0` original resolution), uses `yt-dlp`'s `avatar_uncropped` fast-path on channel playlists, and supports `@handle`, `/channel/...`, `/c/...`, `/user/...`, `/featured`, and `/about` URLs.
+  - Automatically opens bare Instagram/X/Facebook/Threads profile URLs as downloadable HD images (`JPG`, `PNG`, `WEBP`, `GIF`, `PDF` conversion supported) and adds a **Profile Pic** button on both channel playlists and single video fetch dialogs (via `channel_url` / `uploader_url`).
+- **Social Media Stories & Highlights Downloading (Video + Photo + Mixed Media)**:
+  - Added `src/backend/stories.py` to detect and download **Instagram Stories & Highlights**, **Facebook Stories**, and **Snapchat Public Stories** (`snapchat.com/add/<username>` and `story.snapchat.com/s/<username>`), handling video stories, photo stories, and mixed photo+video story playlists in a single fetch.
+  - Automatically falls back to saved Any Downloader Browser Login cookies (`CookieManager`) across both story extraction and `yt-dlp` fetches/downloads, and surfaces clear login guidance when Instagram or Facebook story cookies are missing or expired.
+- **On-Demand Contextual Login Prompts (Only When Needed)**:
+  - Added `LoginRequiredError` and `CookieManager.classify_auth_error()` in `src/backend/cookie_manager.py` to detect authentication-gated links only when an action requires it—covering **Stories**, **private/restricted Posts & Videos** (YouTube bot/age/members checks, Instagram, Facebook, X, Bilibili, etc.), **Profile Pictures**, and **Spotify Playlists** that fail unauthenticated or hit public track limits (**30+** HTML cap / **100+** Embed cap).
+  - Added an interactive **Login Required / Recommended** prompt dialog in `src/ui/main_view.py` with a direct **Login to \<Platform\>** button that opens the embedded browser, saves cookies, and automatically retries the fetch once signed in (plus a **Continue** option when partial Spotify playlist tracks are available).
+
+### 🐛 Bug Fixes
+- **Browser Login Startup & Window Visibility**: Fixed `UnboundLocalError` on `os` in `CookieManager.open_login_window()`, added `pythonw.exe` / frozen `--cookie-browser` support, and excluded `cookie_browser` subprocesses from `SW_HIDE` window-hiding guards.
+- **Already-Logged-In Detection & Clock-Skew Resilience**: Updated `CookieManager.get_logged_in_platforms()`, `cookie_browser.py`, and `spotify_auth.py` to flush and read persisted cookies directly from `browser_profile/Cookies` and avoid local clock-skew false expirations.
+- **Automatic Browser Cleanup on App Exit**: Tracked active login subprocesses in `CookieManager`, added a parent-PID watchdog in `cookie_browser.py`, and hooked `CookieManager.close_active_login_windows()` into app shutdown (`force_exit_app()` and `atexit`) so open login windows close automatically when Any Downloader exits.
+
+---
+
+## **v1.9.7 - Flet 1.0.4 Upgrade & MSIX High-DPI Icon Fix**
 
 ### 🚀 Framework & Dependency Upgrades
 - **Upgraded Flet to 1.0.4**:

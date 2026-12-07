@@ -29,9 +29,16 @@
     "intro",
     "outro"
   ],
-  "cookies_path": null,
+  "cookies_path": "C:\\Users\\sayan\\AppData\\Roaming\\AnyDownloader\\anydownloader_cookies.txt",
   "embed_chapters": true,
   "developer_mode": false,
   "engine_update_interval": "weekly",
-  "engine_last_check_time": 1791442999.120385
+  "engine_last_check_time": 1796643755.5313246,
+  "bug_report_webhook_url": "",
+  "auto_update_engines": true,
+  "spotify_client_id": "",
+  "spotify_client_secret": "",
+  "spotify_access_token": "",
+  "spotify_refresh_token": "",
+  "spotify_token_expires": 0
 }

@@ -16,7 +16,7 @@ from src.backend.settings import SettingsManager
 
 # Default recipient email specified by project owner
 DEVELOPER_EMAIL = "saayanstudiosoft@gmail.com"
-APP_VERSION = "1.9.6"
+APP_VERSION = "2.0.0"
 
 # Default Google Apps Script Webhook URL (can also be configured via Settings or settings.json)
 DEFAULT_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbzpwvHeRik869ydQHaAoRvvPN5QV6BKhQTmuGcE8jP4QbYEsHSEzrSHWkF52eSAPUI/exec"

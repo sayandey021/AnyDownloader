@@ -783,6 +783,21 @@ class DownloaderBackend:
         if self.is_scribd_url(url):
             return self._get_scribd_info(url, settings)
 
+        from src.backend.profile_pic import detect_social_profile_url, fetch_profile_picture_info
+        from src.backend.stories import detect_story_url, fetch_story_info, StoryAuthError
+
+        _story_match = detect_story_url(url)
+        if _story_match:
+            story_info = fetch_story_info(url, settings)
+            if story_info:
+                return story_info
+
+        _profile_match = detect_social_profile_url(url)
+        if _profile_match and _profile_match[0] in ('instagram', 'x', 'facebook', 'threads'):
+            pfp_info = fetch_profile_picture_info(url, settings)
+            if pfp_info:
+                return pfp_info
+
         class DummyLogger:
             def debug(self, msg): pass
             def warning(self, msg): pass
@@ -808,6 +823,9 @@ class DownloaderBackend:
         }
 
         cookies_path = settings.get('cookies_path') if settings else None
+        if not cookies_path:
+            from src.backend.cookie_manager import CookieManager
+            cookies_path = CookieManager.get_anydownloader_cookie_path(create_dir=False)
         browser_cookies = settings.get('browser_cookies', 'none') if settings else 'none'
         
         if cookies_path and os.path.exists(cookies_path):
@@ -1048,7 +1066,14 @@ class DownloaderBackend:
             if "cookie" in yt_err_str and ("could not copy" in yt_err_str or "permission" in yt_err_str or "locked" in yt_err_str):
                 raise Exception(f"Failed to access {browser_cookies} cookies. Please close your browser completely and try again, or export a cookies.txt file instead.")
             
+            from src.backend.cookie_manager import CookieManager
+            _early_auth = CookieManager.classify_auth_error(url, str(yt_e), scenario='post', cookies_path=cookies_path)
+            if _early_auth and _early_auth.platform != 'instagram':
+                raise _early_auth
+
             if "bilibili.com" in url.lower() and ("412" in yt_err_str or "precondition failed" in yt_err_str or "login" in yt_err_str):
+                if _early_auth:
+                    raise _early_auth
                 raise Exception("Bilibili is blocking the request (HTTP 412). To fix this, please go to Settings -> Advanced, select your web browser in 'Browser Cookies' (where you are logged into Bilibili), and try again.")
             
             # Fallback for direct media links (like .gif or .jpg) that yt-dlp's generic extractor rejects
@@ -1118,13 +1143,23 @@ class DownloaderBackend:
                             pass
                 
                 if not out or '"HTTP redirect to login page' in out or '"error":' in out or 'blocked by network security' in out:
+                    from src.backend.cookie_manager import CookieManager
                     if 'instagram.com' in url:
+                        auth_err = CookieManager.classify_auth_error(url, "Instagram blocks multi-image posts without cookies.", scenario='post', cookies_path=cookies_path)
+                        if auth_err:
+                            raise auth_err
                         raise Exception("Instagram blocks multi-image posts without cookies. Go to Settings and click 'Login to Browser (Export Cookies)' to link your account.")
-                    if 'reddit.com' in url and 'blocked by network security' in out:
+                    if 'reddit.com' in url and out and 'blocked by network security' in out:
+                        auth_err = CookieManager.classify_auth_error(url, "Reddit blocked by network security", scenario='post', cookies_path=cookies_path)
+                        if auth_err:
+                            raise auth_err
                         raise Exception("Reddit is blocking the request. To fix this, go to Settings -> Advanced and select your browser in the 'Browser Cookies' dropdown, or use a cookies.txt file.")
                     if 'tumblr.com' in url:
+                        auth_err = CookieManager.classify_auth_error(url, "Tumblr login required", scenario='post', cookies_path=cookies_path)
+                        if auth_err:
+                            raise auth_err
                         raise Exception("Tumblr is blocking the request. To fix this, go to Settings -> Advanced and select your browser in the 'Browser Cookies' dropdown, or use a cookies.txt file.")
-                    return None
+                    raise RuntimeError("gallery-dl returned no media")
                 
                 # gallery-dl outputs JSON arrays. There might be multiple arrays separated by newlines.
                 out = out.strip()
@@ -1327,10 +1362,32 @@ class DownloaderBackend:
                             'thumbnail': entries[0]['thumbnail'] if entries else None,
                         }
             except Exception as g_e:
+                from src.backend.cookie_manager import LoginRequiredError
+                if isinstance(g_e, LoginRequiredError):
+                    raise g_e
                 if "Instagram blocks" in str(g_e) or "Browser cookie extraction" in str(g_e):
                     raise g_e
                 pass
-            
+
+            from src.backend.cookie_manager import CookieManager, PLATFORM_LOGIN_CONFIG, LoginRequiredError
+            if _profile_match:
+                pfp_info = fetch_profile_picture_info(url, settings)
+                if pfp_info:
+                    return pfp_info
+                plat_p, label_p, login_url_p = CookieManager.get_login_target_for_url(url)
+                if plat_p and plat_p in PLATFORM_LOGIN_CONFIG and not CookieManager.is_platform_logged_in(plat_p, cookies_path):
+                    raise LoginRequiredError(
+                        platform=plat_p,
+                        message=f"{label_p} may require logging in to view this profile or private account.",
+                        scenario="profile_pic",
+                        login_url=login_url_p,
+                        platform_label=label_p,
+                    )
+
+            auth_err = CookieManager.classify_auth_error(url, str(yt_e), scenario='post', cookies_path=cookies_path)
+            if auth_err:
+                raise auth_err
+
             import traceback
             traceback.print_exc()
             return None
@@ -1340,8 +1397,18 @@ class DownloaderBackend:
     # ──────────────────────────────────────────────────────────────
     _spotify_token = None
     _spotify_token_expires = 0
+    _spotify_is_user_token = False
+    _spotify_cred_key = None
     _spotify_session = None
     _spotify_session_lock = threading.Lock()
+
+    @classmethod
+    def invalidate_spotify_auth_cache(cls):
+        """Clear cached Spotify Web API token so updated credentials or OAuth tokens take effect."""
+        cls._spotify_token = None
+        cls._spotify_token_expires = 0
+        cls._spotify_is_user_token = False
+        cls._spotify_cred_key = None
 
     @classmethod
     def _get_spotify_session(cls):
@@ -1360,21 +1427,50 @@ class DownloaderBackend:
 
     @classmethod
     def _get_spotify_token(cls):
-        """Get a valid Spotify Web API access token, refreshing if needed."""
+        """Get a valid Spotify Web API access token (OAuth PKCE user token first, then client credentials)."""
         import time as _time
         import base64
+        from src.backend.settings import SettingsManager
+        from src.backend.spotify_auth import refresh_spotify_user_token
 
-        if cls._spotify_token and _time.time() < cls._spotify_token_expires - 60:
+        settings = SettingsManager()
+
+        # 1. Prefer user's OAuth 2.0 PKCE token if connected
+        user_access = (settings.get("spotify_access_token") or "").strip()
+        user_expires = float(settings.get("spotify_token_expires", 0) or 0)
+        user_refresh = (settings.get("spotify_refresh_token") or "").strip()
+        if user_access and _time.time() < user_expires - 60:
+            cls._spotify_is_user_token = True
+            return user_access
+        if user_refresh:
+            refreshed = refresh_spotify_user_token()
+            if refreshed:
+                cls._spotify_is_user_token = True
+                return refreshed
+
+        cls._spotify_is_user_token = False
+
+        # 2. Fall back to client_credentials (custom user credentials first, then spotdl defaults)
+        custom_id = (settings.get("spotify_client_id") or "").strip()
+        custom_secret = (settings.get("spotify_client_secret") or "").strip()
+        if custom_id and custom_secret:
+            client_id, client_secret = custom_id, custom_secret
+        else:
+            try:
+                from spotdl.utils.config import DEFAULT_CONFIG
+                client_id = DEFAULT_CONFIG["client_id"]
+                client_secret = DEFAULT_CONFIG["client_secret"]
+            except Exception:
+                client_id = "5f573c9620494bae87890c0f08a60293"
+                client_secret = "212476d9b0f3472eaa762d90b19b0ba8"
+
+        cred_key = (client_id, client_secret)
+        if (
+            cls._spotify_token
+            and cls._spotify_cred_key == cred_key
+            and _time.time() < cls._spotify_token_expires - 60
+        ):
             return cls._spotify_token
-
-        # Use spotdl's default Spotify app credentials
-        try:
-            from spotdl.utils.config import DEFAULT_CONFIG
-            client_id = DEFAULT_CONFIG["client_id"]
-            client_secret = DEFAULT_CONFIG["client_secret"]
-        except Exception:
-            client_id = "5f573c9620494bae87890c0f08a60293"
-            client_secret = "212476d9b0f3472eaa762d90b19b0ba8"
 
         auth_b64 = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
         session = cls._get_spotify_session()
@@ -1388,6 +1484,7 @@ class DownloaderBackend:
         data = resp.json()
         cls._spotify_token = data["access_token"]
         cls._spotify_token_expires = _time.time() + data.get("expires_in", 3600)
+        cls._spotify_cred_key = cred_key
         return cls._spotify_token
 
     @classmethod
@@ -1417,6 +1514,9 @@ class DownloaderBackend:
             elif resp.status_code == 401:
                 # Token expired, force refresh
                 cls._spotify_token = None
+                if cls._spotify_is_user_token:
+                    from src.backend.settings import SettingsManager
+                    SettingsManager().set("spotify_access_token", "")
                 continue
             else:
                 print(f"[SPOTIFY API] Error {resp.status_code}: {resp.text[:200]}")
@@ -1446,6 +1546,9 @@ class DownloaderBackend:
                 _time.sleep(retry_after)
             elif resp.status_code == 401:
                 cls._spotify_token = None
+                if cls._spotify_is_user_token:
+                    from src.backend.settings import SettingsManager
+                    SettingsManager().set("spotify_access_token", "")
                 continue
             else:
                 print(f"[SPOTIFY API] Pagination error {resp.status_code}: {resp.text[:200]}")
@@ -1467,35 +1570,432 @@ class DownloaderBackend:
         return None, None
 
     def _get_spotify_info(self, url):
-        """Fetch Spotify track/album/playlist metadata via the Spotify Web API with HTML fallback."""
+        """Fetch Spotify metadata via tiered pipeline: Official API -> Authenticated Browser/SpotAPI -> Embed JSON -> HTML."""
         try:
             stype, sid = self._parse_spotify_url(url)
             if not stype or not sid:
                 print(f"[SPOTIFY] Could not parse URL: {url}")
                 return None
 
-            info = None
+            # Tier 1: Official Spotify Web API (OAuth PKCE / custom credentials / spotdl defaults)
+            from src.backend.cookie_manager import LoginRequiredError
+            from src.backend.spotify_auth import is_spotify_connected, has_spotify_browser_cookies
+            is_authed = is_spotify_connected() or has_spotify_browser_cookies()
+            has_browser_auth = has_spotify_browser_cookies()
+
+            result = None
             if stype == 'track':
-                info = self._fetch_spotify_track(sid, url)
+                result = self._fetch_spotify_track(sid, url)
             elif stype == 'album':
-                info = self._fetch_spotify_album(sid, url)
+                result = self._fetch_spotify_album(sid, url)
             elif stype == 'playlist':
-                info = self._fetch_spotify_playlist(sid, url)
+                result = self._fetch_spotify_playlist(sid, url)
             else:
                 print(f"[SPOTIFY] Unsupported type: {stype}")
 
-            # Fallback to HTML scraping if API fails (e.g., due to rate limiting)
-            if not info:
-                print(f"[SPOTIFY] API failed or rate-limited. Falling back to HTML scrape for {url}")
-                info = self._scrape_spotify_html(url, stype)
+            if result:
+                return result
 
-            return info
+            # Tier 2A: If user logged in via browser (sp_dc cookie), try authenticated spotapi first
+            # (unlocks private playlists, editorial playlists, and full pagination)
+            if has_browser_auth:
+                print(f"[SPOTIFY] Web API unavailable. Trying browser-authenticated fetch for {stype}/{sid}")
+                result = self._fetch_spotify_via_spotapi(stype, sid, url)
 
+            if not result:
+                # Tier 2B: Zero-auth Spotify Embed JSON (1 request, up to 100 tracks)
+                print(f"[SPOTIFY] Trying Embed JSON for {stype}/{sid}")
+                embed_info = self._fetch_spotify_embed(stype, sid, url)
+
+                # Tier 3: Full paginated spotapi fallback (for >100-track playlists or if Embed failed)
+                embed_count = len(embed_info.get('entries', [])) if (embed_info and embed_info.get('_type') == 'playlist') else (1 if embed_info else 0)
+                if not has_browser_auth and (not embed_info or (stype in ('playlist', 'album') and embed_count >= 100)):
+                    print(f"[SPOTIFY] Trying paginated spotapi fallback for {stype}/{sid}")
+                    spotapi_info = self._fetch_spotify_via_spotapi(stype, sid, url)
+                    if spotapi_info:
+                        spotapi_count = len(spotapi_info.get('entries', [])) if spotapi_info.get('_type') == 'playlist' else 1
+                        if not embed_info or spotapi_count > embed_count:
+                            result = spotapi_info
+
+                if not result and embed_info:
+                    result = embed_info
+
+                if not result:
+                    # Tier 4: Last-resort static HTML scrape
+                    print(f"[SPOTIFY] Embed/spotapi unavailable. Falling back to HTML scrape for {url}")
+                    result = self._scrape_spotify_html(url, stype)
+
+            if not result:
+                raise LoginRequiredError(
+                    platform='spotify',
+                    message=(
+                        "This Spotify link is private, personalized (e.g. Made For You / Mix), or blocked without an account. "
+                        if not is_authed
+                        else "Spotify could not load this playlist with your current session. Your Spotify login may have expired."
+                    ),
+                    scenario='spotify_playlist',
+                    is_already_logged_in=is_authed,
+                )
+
+            if stype in ('playlist', 'album') and result.get('_type') == 'playlist' and not is_authed:
+                entries = result.get('entries') or []
+                fetched_count = len(entries)
+                declared_total = int(result.get('_spotify_total') or 0)
+                src = result.get('_spotify_source') or ''
+                needs_login = (
+                    (declared_total > fetched_count and fetched_count >= 1)
+                    or (src == 'html' and fetched_count >= 30)
+                    or (src == 'embed' and fetched_count >= 100)
+                )
+                if needs_login:
+                    result['_spotify_needs_login'] = True
+                    if declared_total > fetched_count:
+                        result['_spotify_login_reason'] = (
+                            f"Only {fetched_count} of {declared_total} tracks were fetched without logging in. "
+                            "Log into Spotify to load the full playlist."
+                        )
+                    else:
+                        result['_spotify_login_reason'] = (
+                            f"Spotify's public fallback caps unauthenticated playlists at {fetched_count} tracks (30+ tracks detected). "
+                            "Log into Spotify to load all tracks."
+                        )
+
+            return result
+
+        except LoginRequiredError:
+            raise
         except Exception as e:
             import traceback
             print(f"[SPOTIFY API ERROR] {e}")
             traceback.print_exc()
             return None
+
+    def _fetch_spotify_embed(self, stype, sid, original_url):
+        """Fetch Spotify metadata from the public embed __NEXT_DATA__ JSON (up to 100 tracks, 1 request)."""
+        import json
+        import re
+
+        if stype not in ('track', 'album', 'playlist'):
+            return None
+
+        try:
+            session = self._get_spotify_session()
+            resp = session.get(
+                f"https://open.spotify.com/embed/{stype}/{sid}",
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/131.0.0.0 Safari/537.36"
+                    )
+                },
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                return None
+
+            m = re.search(
+                r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>',
+                resp.text,
+                re.DOTALL,
+            )
+            if not m:
+                return None
+
+            payload = json.loads(m.group(1))
+            entity = (
+                payload.get('props', {})
+                .get('pageProps', {})
+                .get('state', {})
+                .get('data', {})
+                .get('entity', {})
+            )
+            if not entity:
+                return None
+
+            cover_url = ''
+            cover_sources = entity.get('coverArt', {}).get('sources') or []
+            if cover_sources:
+                cover_url = cover_sources[0].get('url', '')
+            if not cover_url:
+                vis_images = entity.get('visualIdentity', {}).get('image') or []
+                if vis_images:
+                    cover_url = vis_images[0].get('url', '')
+
+            if stype == 'track':
+                name = entity.get('name') or entity.get('title') or 'Unknown Track'
+                artists_list = entity.get('artists') or []
+                artist = ', '.join(a.get('name', '') for a in artists_list if a.get('name'))
+                if not artist:
+                    artist = entity.get('subtitle') or 'Unknown Artist'
+                duration_ms = entity.get('duration', 0) or 0
+                return {
+                    'title': f"{artist} - {name}",
+                    'fulltitle': name,
+                    'uploader': artist,
+                    'creator': artist,
+                    'channel': artist,
+                    'duration': duration_ms / 1000 if duration_ms else 0,
+                    'thumbnail': cover_url,
+                    'webpage_url': original_url,
+                    'url': original_url,
+                    'album': '',
+                    'album_artist': '',
+                    'track': name,
+                    'artist': artist,
+                    'year': None,
+                    'extractor_key': 'Spotify',
+                    '_spotify': True,
+                }
+
+            title = entity.get('title') or entity.get('name') or (
+                'Unknown Playlist' if stype == 'playlist' else 'Unknown Album'
+            )
+            owner = entity.get('subtitle') or 'Spotify'
+            track_list = entity.get('trackList') or []
+            entries = []
+            for t in track_list:
+                t_name = t.get('title') or 'Unknown Track'
+                t_artist = t.get('subtitle') or (owner if stype == 'album' else 'Unknown Artist')
+                t_dur_ms = t.get('duration', 0) or 0
+                t_uri = t.get('uri') or ''
+                t_id = t_uri.split(':')[-1] if ':' in t_uri else ''
+                t_url = f"https://open.spotify.com/track/{t_id}" if t_id else original_url
+                entries.append({
+                    'title': f"{t_artist} - {t_name}",
+                    'fulltitle': t_name,
+                    'uploader': t_artist,
+                    'creator': t_artist,
+                    'channel': t_artist,
+                    'duration': t_dur_ms / 1000 if t_dur_ms else 0,
+                    'thumbnail': cover_url,
+                    'webpage_url': t_url,
+                    'url': t_url,
+                    'album': title if stype == 'album' else '',
+                    'album_artist': owner if stype == 'album' else '',
+                    'track': t_name,
+                    'artist': t_artist,
+                    'year': None,
+                    'extractor_key': 'Spotify',
+                    '_spotify': True,
+                })
+
+            if not entries:
+                return None
+            if len(entries) == 1:
+                return entries[0]
+
+            return {
+                '_type': 'playlist',
+                'title': title,
+                'uploader': owner,
+                'thumbnail': cover_url,
+                'webpage_url': original_url,
+                'entries': entries,
+                '_spotify': True,
+                '_spotify_source': 'embed',
+            }
+        except Exception as e:
+            print(f"[SPOTIFY EMBED ERROR] {e}")
+            return None
+
+    def _fetch_spotify_via_spotapi(self, stype, sid, original_url):
+        """Fetch full paginated Spotify metadata via spotapi (using saved browser cookies if available)."""
+        try:
+            import SpotipyFree  # noqa: F401 - applies spotapi fallback TOTP secret
+            from SpotipyFree.Formatter import SpotifyFormatter
+            from spotapi.album import PublicAlbum
+            from spotapi.http.request import TLSClient
+            from spotapi.playlist import PublicPlaylist
+            from spotapi.song import Song
+        except Exception:
+            return None
+
+        try:
+            from src.backend.spotify_auth import load_spotify_browser_cookies
+
+            tls_client = TLSClient("chrome120", "", auto_retries=3)
+            for domain, path, name, value in load_spotify_browser_cookies():
+                try:
+                    tls_client.cookies.set(name, value, domain=domain, path=path)
+                except Exception:
+                    pass
+
+            if stype == 'track':
+                track_union = Song(client=tls_client).get_track_info(sid).get("data", {}).get("trackUnion")
+                if not track_union:
+                    return None
+                raw_artists = (track_union.get("firstArtist") or {}).get("items", []) + (
+                    (track_union.get("otherArtists") or {}).get("items", [])
+                )
+                formatted_artists = SpotifyFormatter.formatArtists(raw_artists) if raw_artists else []
+                t = SpotifyFormatter.formatTrack(track_union, formatted_artists)
+                return self._spotify_api_track_to_info(t, original_url)
+
+            if stype == 'album':
+                alb_api = PublicAlbum(sid, client=tls_client)
+                first = alb_api.get_album_info(limit=343)
+                alb_union = (first.get("data") or {}).get("albumUnion")
+                if not alb_union:
+                    return None
+                album_name = alb_union.get("name", "Unknown Album")
+                raw_artists = (alb_union.get("artists") or {}).get("items", [])
+                formatted_artists = SpotifyFormatter.formatArtists(raw_artists) if raw_artists else []
+                album_artist = ", ".join(a.get("name", "") for a in formatted_artists if a.get("name"))
+                cover_sources = (alb_union.get("coverArt") or {}).get("sources") or []
+                cover_url = cover_sources[0].get("url", "") if cover_sources else ""
+                release_year = ((alb_union.get("date") or {}).get("isoString") or "")[:4]
+
+                tracks_v2 = alb_union.get("tracksV2") or {}
+                total_count = int(tracks_v2.get("totalCount") or 0)
+                raw_items = list(tracks_v2.get("items") or [])
+                offset = len(raw_items)
+                while offset < total_count:
+                    chunk = alb_api.get_album_info(limit=343, offset=offset)
+                    chunk_items = (
+                        ((chunk.get("data") or {}).get("albumUnion") or {}).get("tracksV2") or {}
+                    ).get("items") or []
+                    if not chunk_items:
+                        break
+                    raw_items.extend(chunk_items)
+                    offset += len(chunk_items)
+
+                formatted_tracks = SpotifyFormatter.formatTracks(raw_items) if raw_items else []
+                entries = [
+                    self._spotify_api_album_track_to_info(
+                        t, album_name, album_artist, cover_url, release_year, original_url
+                    )
+                    for t in formatted_tracks
+                    if isinstance(t, dict)
+                ]
+                if not entries:
+                    return None
+                if len(entries) == 1:
+                    return entries[0]
+                return {
+                    '_type': 'playlist',
+                    'title': album_name,
+                    'uploader': album_artist or 'Spotify',
+                    'thumbnail': cover_url,
+                    'webpage_url': original_url,
+                    'entries': entries,
+                    '_spotify': True,
+                    '_spotify_source': 'spotapi',
+                    '_spotify_total': total_count,
+                }
+
+            if stype == 'playlist':
+                pl_api = PublicPlaylist(sid, client=tls_client)
+                first = pl_api.get_playlist_info(limit=343)
+                pl_v2 = (first.get("data") or {}).get("playlistV2")
+                if not pl_v2:
+                    return None
+
+                playlist_name = pl_v2.get("name", "Unknown Playlist")
+                owner = ((pl_v2.get("ownerV2") or {}).get("data") or {}).get("name") or "Spotify"
+                cover_url = ""
+                try:
+                    img_items = (pl_v2.get("images") or {}).get("items") or []
+                    if img_items and img_items[-1].get("sources"):
+                        cover_url = img_items[-1]["sources"][0].get("url", "")
+                except Exception:
+                    pass
+
+                content = pl_v2.get("content") or {}
+                total_count = int(content.get("totalCount") or 0)
+                raw_items = list(content.get("items") or [])
+                offset = len(raw_items)
+                while offset < total_count:
+                    chunk = pl_api.get_playlist_info(limit=343, offset=offset)
+                    chunk_items = (
+                        ((chunk.get("data") or {}).get("playlistV2") or {}).get("content") or {}
+                    ).get("items") or []
+                    if not chunk_items:
+                        break
+                    raw_items.extend(chunk_items)
+                    offset += len(chunk_items)
+
+                entries = []
+                for raw_item in raw_items:
+                    if not isinstance(raw_item, dict):
+                        continue
+                    try:
+                        formatted = SpotifyFormatter.formatPlaylistTrack(raw_item)
+                        track = formatted.get("track") or {}
+                    except Exception:
+                        v2_data = ((raw_item.get("itemV2") or {}).get("data") or {})
+                        if not v2_data or v2_data.get("__typename") != "Track":
+                            continue
+                        track = {
+                            "name": v2_data.get("name", "Unknown Track"),
+                            "duration_ms": (v2_data.get("trackDuration") or {}).get("totalMilliseconds", 0),
+                            "artists": (v2_data.get("artists") or {}).get("items", []),
+                            "album": v2_data.get("albumOfTrack") or {},
+                            "external_urls": {
+                                "spotify": "https://open.spotify.com/track/"
+                                + str(v2_data.get("uri", "")).removeprefix("spotify:track:")
+                            },
+                        }
+
+                    name = track.get('name', 'Unknown Track')
+                    raw_artists = track.get('artists') or []
+                    artist_names = [
+                        a.get('name') or (a.get('profile') or {}).get('name', '')
+                        for a in raw_artists
+                        if isinstance(a, dict)
+                    ]
+                    artist = ', '.join(n for n in artist_names if n) or 'Unknown Artist'
+                    album = track.get('album') or {}
+                    album_name = album.get('name', '')
+                    album_artist = ', '.join(
+                        a.get('name', '') for a in album.get('artists', []) if isinstance(a, dict) and a.get('name')
+                    )
+                    alb_images = album.get('images') or (album.get('coverArt') or {}).get('sources') or []
+                    t_cover = alb_images[0].get('url', '') if alb_images else cover_url
+                    duration_ms = track.get('duration_ms', 0) or 0
+                    release_date = album.get('release_date', '')
+                    year = release_date[:4] if release_date else None
+                    track_url = (track.get('external_urls') or {}).get('spotify', original_url)
+
+                    entries.append({
+                        'title': f"{artist} - {name}",
+                        'fulltitle': name,
+                        'uploader': artist,
+                        'creator': artist,
+                        'channel': artist,
+                        'duration': duration_ms / 1000 if duration_ms else 0,
+                        'thumbnail': t_cover,
+                        'webpage_url': track_url,
+                        'url': track_url,
+                        'album': album_name,
+                        'album_artist': album_artist,
+                        'track': name,
+                        'artist': artist,
+                        'year': int(year) if year and year.isdigit() else None,
+                        'extractor_key': 'Spotify',
+                        '_spotify': True,
+                    })
+
+                if not entries:
+                    return None
+                if len(entries) == 1:
+                    return entries[0]
+                return {
+                    '_type': 'playlist',
+                    'title': playlist_name,
+                    'uploader': owner or 'Spotify',
+                    'thumbnail': cover_url,
+                    'webpage_url': original_url,
+                    'entries': entries,
+                    '_spotify': True,
+                    '_spotify_source': 'spotapi',
+                    '_spotify_total': total_count,
+                }
+        except Exception as e:
+            print(f"[SPOTIFY SPOTAPI FALLBACK ERROR] {e}")
+            return None
+
+        return None
 
     def _scrape_spotify_html(self, url, stype):
         """Fallback method to extract basic metadata directly from Spotify HTML."""
@@ -1561,6 +2061,15 @@ class DownloaderBackend:
                     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
                         entries = list(executor.map(fetch_track_info, unique_urls))
 
+                total_in_desc = 0
+                if description:
+                    m_tot = re.search(r'(\d[\d,]*)\s+(?:items|songs|tracks)', description, re.IGNORECASE)
+                    if m_tot:
+                        try:
+                            total_in_desc = int(m_tot.group(1).replace(',', ''))
+                        except ValueError:
+                            total_in_desc = 0
+
                 return {
                     '_type': 'playlist',
                     'title': title,
@@ -1569,6 +2078,8 @@ class DownloaderBackend:
                     'webpage_url': url,
                     'entries': entries,
                     '_spotify': True,
+                    '_spotify_source': 'html',
+                    '_spotify_total': total_in_desc,
                 }
             else:
                 return {
@@ -1598,7 +2109,7 @@ class DownloaderBackend:
         return self._spotify_api_track_to_info(data, original_url)
 
     def _collect_all_pages(self, first_page_items, next_url):
-        """Collect all paginated items, using concurrent requests when total/offset are known."""
+        """Collect all paginated items in exact offset order using concurrent requests."""
         all_items = list(first_page_items)
         if not next_url:
             return all_items
@@ -1619,26 +2130,33 @@ class DownloaderBackend:
                 offset = page.get('offset', 0) + limit
                 if total and offset < total:
                     import urllib.parse
-                    concurrent_urls = []
+                    concurrent_tasks = []
                     while offset < total:
                         parsed = urllib.parse.urlparse(remaining_url)
                         params = urllib.parse.parse_qs(parsed.query)
                         params['offset'] = [str(offset)]
                         new_query = urllib.parse.urlencode(params, doseq=True)
                         new_url = urllib.parse.urlunparse(parsed._replace(query=new_query))
-                        concurrent_urls.append(new_url)
+                        concurrent_tasks.append((offset, new_url))
                         offset += limit
 
-                    if concurrent_urls:
-                        with ThreadPoolExecutor(max_workers=min(6, len(concurrent_urls))) as pool:
-                            futures = {pool.submit(self._spotify_api_get_url, u): u for u in concurrent_urls}
+                    if concurrent_tasks:
+                        page_results = {}
+                        with ThreadPoolExecutor(max_workers=min(6, len(concurrent_tasks))) as pool:
+                            futures = {
+                                pool.submit(self._spotify_api_get_url, u): off
+                                for off, u in concurrent_tasks
+                            }
                             for future in as_completed(futures):
+                                off = futures[future]
                                 try:
                                     p = future.result()
                                     if p:
-                                        all_items.extend(p.get('items', []))
+                                        page_results[off] = p.get('items', [])
                                 except Exception as ex:
-                                    print(f"[SPOTIFY] Concurrent page fetch error: {ex}")
+                                    print(f"[SPOTIFY] Concurrent page fetch error (offset={off}): {ex}")
+                        for off in sorted(page_results.keys()):
+                            all_items.extend(page_results[off])
                     remaining_url = None  # All done
 
         return all_items
@@ -1699,7 +2217,9 @@ class DownloaderBackend:
 
         entries = []
         for item in all_playlist_items:
-            track = item.get('track')
+            if not isinstance(item, dict):
+                continue
+            track = item.get('track') or item.get('item')
             if not track:
                 continue
             entries.append(self._spotify_api_track_to_info(track, original_url))
@@ -3317,63 +3837,100 @@ class DownloaderBackend:
                 threading.Thread(target=download_manga_task, daemon=True).start()
             return task_id
 
-        if is_thumbnail:
+        if is_thumbnail or (info and (info.get('_is_profile_picture') or info.get('_is_direct_image'))) or (is_image and not is_manga and info and info.get('url') and not info.get('extractor')):
             def download_thumb_task():
-                import requests
+                import io
                 import re
                 try:
                     if self.active_tasks.get(task_id, False):
                         if on_error: on_error("Cancelled")
                         return
 
-                    thumb_url = info.get('thumbnail') if info else None
-                    if not thumb_url and info and info.get('thumbnails'):
-                        thumb_url = info['thumbnails'][0]['url']
-                        
-                    # Fallback for playlists without a top-level thumbnail
-                    if not thumb_url and info and info.get('_type') == 'playlist':
-                        entries = info.get('entries', [])
-                        if entries:
-                            first = entries[0]
-                            thumb_url = first.get('thumbnail') or (first.get('thumbnails', [{}])[0].get('url', '') if first.get('thumbnails') else '')
-                    
+                    is_pfp = bool(info and info.get('_is_profile_picture'))
+                    is_direct_img = is_pfp or bool(info and info.get('_is_direct_image')) or (is_image and not is_manga and bool(info and info.get('url') and not info.get('extractor')))
+                    if is_direct_img:
+                        thumb_url = info.get('url') or info.get('thumbnail')
+                    else:
+                        thumb_url = info.get('thumbnail') if info else None
+                        if not thumb_url and info and info.get('thumbnails'):
+                            thumb_url = info['thumbnails'][-1]['url']
+
+                        # Fallback for playlists without a top-level thumbnail
+                        if not thumb_url and info and info.get('_type') == 'playlist':
+                            entries = info.get('entries', [])
+                            if entries:
+                                first = entries[0]
+                                thumb_url = first.get('thumbnail') or (first.get('thumbnails', [{}])[0].get('url', '') if first.get('thumbnails') else '')
+
                     if not thumb_url:
-                        if on_error: on_error("No thumbnail found")
+                        if on_error: on_error("No image found")
                         return
 
-                    title = info.get('title', 'Thumbnail') if info else 'Thumbnail'
-                    title = re.sub(r'[\\/*?:"<>|]', "", title)
-                    
-                    if custom_filename:
-                        ext = thumb_url.split('.')[-1].split('?')[0]
-                        if len(ext) > 4 or not ext.isalnum(): ext = 'jpg'
-                        final_name = custom_filename.replace('%(ext)s', ext).replace('%(title)s', title)
-                    else:
-                        ext = thumb_url.split('.')[-1].split('?')[0]
-                        if len(ext) > 4 or not ext.isalnum(): ext = 'jpg'
-                        
-                        # Settings template fallback
-                        tmpl = settings.get('filename_template', '%(title)s.%(ext)s') if settings else '%(title)s.%(ext)s'
-                        final_name = tmpl.replace('%(title)s', title).replace('%(ext)s', ext)
+                    title = info.get('title', 'Profile Picture' if is_pfp else 'Thumbnail') if info else 'Thumbnail'
+                    title = re.sub(r'[\\/*?:"<>|]', "", title).strip() or "Image"
 
+                    src_ext = thumb_url.split('.')[-1].split('?')[0].lower()
+                    if len(src_ext) > 4 or not src_ext.isalnum():
+                        src_ext = info.get('ext', 'jpg') if info else 'jpg'
+                    if src_ext == 'jpeg':
+                        src_ext = 'jpg'
+
+                    target_ext = (image_ext or src_ext or 'jpg').lower()
+                    if target_ext == 'jpeg':
+                        target_ext = 'jpg'
+
+                    if custom_filename:
+                        final_name = custom_filename.replace('%(ext)s', target_ext).replace('%(title)s', title)
+                        if not final_name.lower().endswith(f".{target_ext}"):
+                            if '%(ext)s' not in custom_filename:
+                                final_name = f"{final_name}.{target_ext}"
+                    else:
+                        tmpl = settings.get('filename_template', '%(title)s.%(ext)s') if settings else '%(title)s.%(ext)s'
+                        final_name = tmpl.replace('%(title)s', title).replace('%(ext)s', target_ext)
+
+                    base_name, ext_part = os.path.splitext(final_name)
                     final_path = os.path.join(output_path, final_name)
-                    
+                    counter = 1
+                    while os.path.exists(final_path):
+                        final_path = os.path.join(output_path, f"{base_name} ({counter}){ext_part}")
+                        counter += 1
+                    final_name = os.path.basename(final_path)
+
                     if on_progress:
                         on_progress({'percent': 50, 'speed': '', 'eta': '', 'downloaded_bytes': 0, 'total_bytes': 0, 'filename': final_name, 'status': 'downloading'})
-                    
-                    r = requests.get(thumb_url, timeout=15)
+
+                    from src.backend.profile_pic import _http_get
+                    r = _http_get(
+                        thumb_url,
+                        headers={'Referer': info.get('original_url', url) if info else url},
+                        timeout=15,
+                    )
                     r.raise_for_status()
-                    
+
                     if self.active_tasks.get(task_id, False):
                         if on_error: on_error("Cancelled")
                         return
-                        
+
+                    content_bytes = r.content
+                    if target_ext != src_ext and target_ext in ('jpg', 'png', 'webp', 'pdf'):
+                        try:
+                            from PIL import Image
+                            img = Image.open(io.BytesIO(content_bytes))
+                            if target_ext in ('jpg', 'pdf') and img.mode != 'RGB':
+                                img = img.convert('RGB')
+                            out_buf = io.BytesIO()
+                            pil_fmt = 'JPEG' if target_ext == 'jpg' else target_ext.upper()
+                            img.save(out_buf, format=pil_fmt)
+                            content_bytes = out_buf.getvalue()
+                        except Exception:
+                            pass
+
                     with open(final_path, 'wb') as f:
-                        f.write(r.content)
-                        
+                        f.write(content_bytes)
+
                     if on_progress:
-                        on_progress({'percent': 100, 'speed': '', 'eta': '', 'downloaded_bytes': len(r.content), 'total_bytes': len(r.content), 'filename': final_name, 'status': 'finished'})
-                        
+                        on_progress({'percent': 100, 'speed': '', 'eta': '', 'downloaded_bytes': len(content_bytes), 'total_bytes': len(content_bytes), 'filename': final_name, 'status': 'finished'})
+
                     if on_finish:
                         on_finish(final_path)
                 except Exception as e:
@@ -3383,7 +3940,7 @@ class DownloaderBackend:
                 finally:
                     if task_id in self.active_tasks:
                         del self.active_tasks[task_id]
-                        
+
             if self.run_thread:
                 self.run_thread(download_thumb_task)
             else:
@@ -3636,6 +4193,9 @@ class DownloaderBackend:
                     ydl_opts['paths']['temp'] = unique_temp
                     
                 cookies_path = settings.get('cookies_path')
+                if not cookies_path:
+                    from src.backend.cookie_manager import CookieManager
+                    cookies_path = CookieManager.get_anydownloader_cookie_path(create_dir=False)
                 browser_cookies = settings.get('browser_cookies', 'none')
                 
                 if cookies_path and os.path.exists(cookies_path):
@@ -4393,6 +4953,9 @@ class DownloaderBackend:
                     ydl_opts['paths']['temp'] = temp_path
                     
                 cookies_path = settings.get('cookies_path')
+                if not cookies_path:
+                    from src.backend.cookie_manager import CookieManager
+                    cookies_path = CookieManager.get_anydownloader_cookie_path(create_dir=False)
                 browser_cookies = settings.get('browser_cookies', 'none')
                 
                 if cookies_path and os.path.exists(cookies_path):
